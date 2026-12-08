@@ -333,7 +333,7 @@ def update_workspace_billing_account():
     billing_account_id = update_workspace_billing_account_request["billing_account_id"]
     user_email = update_workspace_billing_account_request.get("user_email")
     if user_email:
-        ownership.require_any_workspace_owner(workspace_project_id, user_email)
+        ownership.require_billing_change_allowed(workspace_project_id, user_email)
         ownership.require_billing_account_user(billing_account_id, user_email)
     else:
         logger.warning("Billing change without user_email")

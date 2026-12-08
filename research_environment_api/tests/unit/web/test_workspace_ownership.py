@@ -11,6 +11,7 @@ from google.api_core import exceptions as google_exceptions
 from research_environment_api.modules.workspace_management import ownership
 
 RECORD_LOOKUP = ownership._creation_record_state
+COLLABORATOR_LOOKUP = ownership._is_recorded_collaborator
 
 WORKSPACES_FOLDER = "111"
 SHARING_FOLDER = "222"
@@ -59,6 +60,14 @@ def projects(mock_config):
     mock_config.workbenches_parent_project_id = WORKSPACES_FOLDER
     mock_config.sharing_folder_id = SHARING_FOLDER
     return known
+
+
+@pytest.fixture(autouse=True)
+def no_collaborator_records(mocker):
+    """No user is a recorded collaborator unless a test says so."""
+    return mocker.patch.object(
+        ownership, "_is_recorded_collaborator", return_value=False
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -763,3 +772,102 @@ def test_record_lookup_failure(mocker, mock_config):
         RECORD_LOOKUP("p", OWNER, BuildType.WORKSPACE_CREATION)
         == ownership.LOOKUP_FAILED
     )
+
+
+class TestMemberConnectsBilling:
+    """A recorded collaborator in a research workspace may connect their own
+    billing account while the workspace has none; everything else on the
+    billing route stays owner-only."""
+
+    BODY = {"workspace_project_id": "ws-owner-1", "billing_account_id": "MINE"}
+
+    @pytest.fixture
+    def member(self, mocker, mock_config):
+        from research_environment_api.modules.billing_management import services
+
+        state = {"members": {OTHER}, "billing": "", "roles": {"MINE": "owner"}}
+        mocker.patch.object(
+            ownership,
+            "_is_recorded_collaborator",
+            side_effect=lambda project_id, email: email in state["members"],
+        )
+        mock_config.google_cloud_billing_client.get_project_billing_info.side_effect = (
+            lambda name: SimpleNamespace(billing_account_name=state["billing"])
+        )
+        mocker.patch.object(
+            services,
+            "_billing_account_role_for",
+            side_effect=lambda email, account: state["roles"].get(
+                account.split("/")[-1]
+            ),
+        )
+        return state
+
+    def post(self, api, **body):
+        return api.post(
+            "/workspace/update_billing",
+            json={**self.BODY, "user_email": OTHER, **body},
+            headers=AUTH,
+        )
+
+    def test_member_connects_own_account_to_unbilled_workspace(
+        self, api, scheduled, member
+    ):
+        assert self.post(api).status_code == 200
+        scheduled["billing"].assert_called_once_with("ws-owner-1", "MINE")
+
+    def test_member_cannot_change_an_existing_account(self, api, scheduled, member):
+        member["billing"] = "billingAccounts/OWNERS"
+        response = self.post(api)
+        assert response.status_code == 403
+        assert response.get_json()["error"] == "not_authorized"
+        scheduled["billing"].assert_not_called()
+
+    def test_member_cannot_attach_someone_elses_account(self, api, scheduled, member):
+        assert self.post(api, billing_account_id="THEIRS").status_code == 403
+        scheduled["billing"].assert_not_called()
+
+    def test_non_member_is_refused(self, api, scheduled, member):
+        member["members"] = set()
+        assert self.post(api).status_code == 403
+        scheduled["billing"].assert_not_called()
+
+    def test_not_for_sharing_workspaces(self, api, scheduled, member):
+        assert self.post(api, workspace_project_id="share-owner-1").status_code == 403
+        scheduled["billing"].assert_not_called()
+
+    def test_lookup_failures_refuse(self, api, scheduled, member, mock_config, mocker):
+        mock_config.google_cloud_billing_client.get_project_billing_info.side_effect = (
+            RuntimeError("billing down")
+        )
+        assert self.post(api).status_code == 503
+        ownership._is_recorded_collaborator.side_effect = (
+            ownership.OwnershipCheckUnavailableError()
+        )
+        assert self.post(api).status_code == 503
+        scheduled["billing"].assert_not_called()
+
+    def test_owner_may_still_change_an_existing_account(self, api, scheduled, member):
+        member["billing"] = "billingAccounts/OLD"
+        response = api.post(
+            "/workspace/update_billing",
+            json={**self.BODY, "user_email": OWNER},
+            headers=AUTH,
+        )
+        assert response.status_code == 200
+
+
+def test_collaborator_record_lookup(mock_db_session):
+    query = mock_db_session.query.return_value
+    query.filter.return_value.first.return_value = ("row-id",)
+    assert COLLABORATOR_LOOKUP("ws-owner-1", OTHER) is True
+    query.filter.return_value.first.return_value = None
+    assert COLLABORATOR_LOOKUP("ws-owner-1", OTHER) is False
+
+
+def test_collaborator_record_lookup_failure(mocker, mock_config):
+    mocker.patch.object(
+        ownership.app, "database_session", side_effect=RuntimeError("db")
+    )
+    with pytest.raises(ownership.OwnershipCheckUnavailableError):
+        COLLABORATOR_LOOKUP("ws-owner-1", OTHER)

@@ -216,6 +216,66 @@ def require_shared_workspace_owner(project_id: str, user_email: str):
     )
 
 
+def _is_recorded_collaborator(project_id: str, user_email: str) -> bool:
+    """True if the API's collaborator records list the user as a collaborator
+    on a workbench in the project (the records the workspace listing uses for
+    workspaces shown as shared with the user)."""
+    from research_environment_api.modules.workbench_management.models import (
+        CollaboratorStatus,
+        WorkbenchCollaboratorData,
+    )
+
+    try:
+        with app.database_session() as session:
+            row = (
+                session.query(WorkbenchCollaboratorData.id)
+                .filter(
+                    WorkbenchCollaboratorData.workspace_project_id == project_id,
+                    WorkbenchCollaboratorData.collaborator_email == user_email,
+                    WorkbenchCollaboratorData.status == CollaboratorStatus.SUCCESS,
+                )
+                .first()
+            )
+    except Exception as error:
+        logger.warning("Collaborator record lookup failed: %s", type(error).__name__)
+        raise OwnershipCheckUnavailableError
+    return row is not None
+
+
+def _has_billing_account(project_id: str) -> bool:
+    try:
+        info = app.config.google_cloud_billing_client.get_project_billing_info(
+            name=f"projects/{project_id}"
+        )
+    except Exception as error:
+        logger.warning("Billing lookup failed: %s", type(error).__name__)
+        raise OwnershipCheckUnavailableError
+    return bool(info.billing_account_name)
+
+
+def require_billing_change_allowed(project_id: str, user_email: str):
+    """The owner of either kind of workspace may change its billing account.
+    A recorded collaborator in a research workspace may connect a billing
+    account only while the workspace has none."""
+    try:
+        return require_any_workspace_owner(project_id, user_email)
+    except NotWorkspaceOwnerError:
+        pass
+    project = _get_project(project_id)
+    if (
+        project is None
+        or _state(project) != ACTIVE
+        or project.parent != _folder(app.config.workbenches_parent_project_id)
+        or not _is_recorded_collaborator(project_id, user_email)
+    ):
+        raise NotWorkspaceOwnerError
+    if _has_billing_account(project_id):
+        raise NotWorkspaceOwnerError(
+            "Only the workspace owner can change its billing account."
+        )
+    return project
+
+
 class NotBillingAccountUserError(OwnershipError):
     default_message = "You cannot use this billing account."
 
