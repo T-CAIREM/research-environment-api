@@ -295,12 +295,32 @@ def celery_eager(celery_eager_config, mocker, db_engine):
 # -----------------------------------------------------------------------------
 
 
-@pytest.fixture
-def mock_workspace_services(mocker):
-    """Patch workspace-project lookup to avoid external calls."""
+@pytest.fixture(autouse=True)
+def workspace_ownership(mocker):
+    """The acting user owns every workspace and sharing project in these tests.
+
+    The real check reads the project from Resource Manager, which is not
+    available here (its client has no reachable service). The checks with the
+    project supplied and the creation and collaborator records read from this
+    database are in test_ownership_records_integration.py and in the
+    ownership tests of test_workbench_api_workflow_integration.py."""
+    from research_environment_api.modules.workspace_management import ownership
+
     mock_workspace = MagicMock()
     mock_workspace.name = "projects/123456789"
-    return mocker.patch(
-        "research_environment_api.web.workbench_management.views.workspace_services.get_active_google_project",
-        return_value=mock_workspace,
+    mocker.patch.object(
+        ownership, "require_shared_workspace_owner", return_value=mock_workspace
     )
+    mocker.patch.object(ownership, "require_billing_account_user")
+    mocker.patch.object(
+        ownership, "require_workspace_owner_to_stop", return_value=mock_workspace
+    )
+    return mocker.patch.object(
+        ownership, "require_workspace_owner", return_value=mock_workspace
+    )
+
+
+@pytest.fixture
+def mock_workspace_services(workspace_ownership):
+    """Workspace-project lookup for workbench creation."""
+    return workspace_ownership

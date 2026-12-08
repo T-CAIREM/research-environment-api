@@ -24,6 +24,8 @@ class SharedBucketCreationRequest(Schema):
 
 class SharedBucketDeletionRequest(Schema):
     bucket_name = fields.Str(required=True)
+    # Optional for compatibility; when given, the user must own the bucket.
+    user_email = fields.Str(validate=validate.Email())
 
 
 class ShareBucketRequest(Schema):
@@ -88,3 +90,33 @@ class SharedBucketObject(Schema):
     full_path = fields.Str(required=True)
     size = fields.Str()
     modification_time = fields.Str()
+    size_bytes = fields.Int()
+    generation = fields.Int()
+    exportable = fields.Bool(required=True)
+    export_refusal = fields.Str(allow_none=True)
+
+
+class ExportSharedBucketObjectRequest(Schema):
+    bucket_name = fields.Str(required=True)
+    full_path = fields.Str(required=True, validate=validate.Length(min=1))
+    user_email = fields.Str(required=True, validate=validate.Email())
+    generation = fields.Int(load_default=None, allow_none=True)
+
+
+class ExportSharedBucketObjectResponse(Schema):
+    export_id = fields.Str(required=True)
+    signed_url = fields.Str(required=True)
+    expires_at = fields.Str(required=True)
+    expires_in = fields.Int(required=True)
+    filename = fields.Str(required=True)
+    size = fields.Int(required=True)
+    format = fields.Str(required=True)
+    crc32c = fields.Str(allow_none=True)
+    md5_hash = fields.Str(allow_none=True)
+
+
+class ExportSettings(Schema):
+    enabled = fields.Bool(required=True)
+    allowed_extensions = fields.List(fields.Str(), required=True)
+    max_bytes = fields.Int(required=True)
+    link_expiry_seconds = fields.Int(required=True)

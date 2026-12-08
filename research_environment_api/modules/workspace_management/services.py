@@ -26,10 +26,14 @@ from research_environment_api.modules.monitoring_management import (
     models,
     monitoring as monitoring_services,
 )
-from research_environment_api.modules.common.error_handlers import safe_google_service_call
+from research_environment_api.modules.common.error_handlers import (
+    safe_google_service_call,
+)
 
 
-def _compute_accessibility(billing_info: entities.BillingInfo, service_errors: list) -> tuple[bool, Optional[str]]:
+def _compute_accessibility(
+    billing_info: entities.BillingInfo, service_errors: list
+) -> tuple[bool, Optional[str]]:
     """Derive accessibility based on billing and critical service errors.
     Rules (minimal to avoid over-engineering):
       - Inaccessible if billing_account_id missing OR billing disabled.
@@ -230,9 +234,9 @@ def _build_workspace_entity(
     billing_info_entity = _build_billing_entity(gcp_project.name)
     region = gcp_project.labels["region"]
     is_owner = gcp_project.labels["cloud_identity_username"] == user_email.split("@")[0]
-    
+
     service_errors = []
-    
+
     # Safely fetch billing info with error handling
     billing_info_entity, billing_error = safe_google_service_call(
         func=lambda: _build_billing_entity(gcp_project.name),
@@ -242,12 +246,12 @@ def _build_workspace_entity(
         default_return=entities.BillingInfo(
             billing_account_id=None,
             billing_enabled=False,
-        )
+        ),
     )
-    
+
     if billing_error:
         service_errors.append(billing_error)
-    
+
     # Safely fetch workbenches with error handling
     workbenches, workbench_error = safe_google_service_call(
         func=lambda: list_workbenches(
@@ -259,9 +263,9 @@ def _build_workspace_entity(
         resource_id=gcp_project_id,
         service_name="Workbench Management",
         operation="list_workbenches",
-        default_return=[]
+        default_return=[],
     )
-    
+
     if workbench_error:
         service_errors.append(workbench_error)
 
@@ -279,7 +283,9 @@ def _build_workspace_entity(
         else entities.WorkspaceStatus.CREATED
     )
 
-    is_accessible, denial_reason = _compute_accessibility(billing_info_entity, service_errors)
+    is_accessible, denial_reason = _compute_accessibility(
+        billing_info_entity, service_errors
+    )
     return entities.Workspace(
         gcp_project_id=gcp_project_id,
         billing_info=billing_info_entity,
@@ -299,9 +305,9 @@ def _build_shared_workspace_entity(
     caller_username: str,
 ) -> entities.SharedWorkspace:
     gcp_project_id = gcp_project.project_id
-    
+
     service_errors = []
-    
+
     # Safely fetch billing info with error handling
     billing_info_entity, billing_error = safe_google_service_call(
         func=lambda: _build_billing_entity(gcp_project.name),
@@ -311,12 +317,12 @@ def _build_shared_workspace_entity(
         default_return=entities.BillingInfo(
             billing_account_id=None,
             billing_enabled=False,
-        )
+        ),
     )
-    
+
     if billing_error:
         service_errors.append(billing_error)
-    
+
     # Safely fetch buckets with error handling
     buckets, bucket_error = safe_google_service_call(
         func=lambda: list_accessible_buckets_in_project(
@@ -327,12 +333,12 @@ def _build_shared_workspace_entity(
         resource_id=gcp_project_id,
         service_name="Storage Management",
         operation="list_accessible_buckets",
-        default_return=[]
+        default_return=[],
     )
-    
+
     if bucket_error:
         service_errors.append(bucket_error)
-    
+
     workspace_workflow_in_progress = _match_workspace_workflow(
         gcp_project_id, workflows_in_progress
     )
@@ -342,7 +348,9 @@ def _build_shared_workspace_entity(
         else entities.WorkspaceStatus.CREATED
     )
     is_owner = gcp_project.labels["cloud_identity_username"] == caller_username
-    is_accessible, denial_reason = _compute_accessibility(billing_info_entity, service_errors)
+    is_accessible, denial_reason = _compute_accessibility(
+        billing_info_entity, service_errors
+    )
     return entities.SharedWorkspace(
         gcp_project_id=gcp_project_id,
         billing_info=billing_info_entity,
@@ -455,5 +463,5 @@ def get_project(gcp_project_id: str, email: str):
         gcp_project_id=gcp_project_id,
         status=status,
         owner=owner,
-        **({"region": region} if region else {})
+        **({"region": region} if region else {}),
     )

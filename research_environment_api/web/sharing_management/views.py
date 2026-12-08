@@ -1,10 +1,15 @@
-from flask import request
+from flask import g, request
 
-from research_environment_api.modules.sharing_management import entities, services
+from research_environment_api.modules.sharing_management import (
+    entities,
+    export,
+    services,
+)
 from research_environment_api.web.sharing_management import (
     sharing_management_bp,
     schemas,
 )
+from research_environment_api.modules.workspace_management import ownership
 from research_environment_api.web.decorators import validate_token
 
 
@@ -30,6 +35,10 @@ def create_shared_bucket():
     """
     body = request.get_json()
     shared_bucket_creation_request = schemas.SharedBucketCreationRequest().load(body)
+    ownership.require_shared_workspace_owner(
+        shared_bucket_creation_request["workspace_project_id"],
+        shared_bucket_creation_request["user_email"],
+    )
     shared_bucket_creation_entity = entities.SharedBucketCreation(
         **shared_bucket_creation_request
     )
@@ -61,6 +70,9 @@ def delete_shared_bucket():
     """
     body = request.get_json()
     shared_bucket_deletion_request = schemas.SharedBucketDeletionRequest().load(body)
+    ownership.require_acting_user(
+        shared_bucket_deletion_request.get("user_email"), "Bucket deletion"
+    )
     shared_bucket_deletion_entity = entities.SharedBucketDeletion(
         **shared_bucket_deletion_request
     )
@@ -161,6 +173,59 @@ def generate_signed_url():
     signed_url = services.generate_signed_url(signed_url_generation_entity)
 
     return {"signed_url": signed_url}, 200
+
+
+@sharing_management_bp.post("/bucket/export")
+@validate_token
+def export_shared_bucket_object():
+    """Export a model file from a shared bucket.
+    ---
+    post:
+      tags:
+        - sharing_management
+      description: Validates a model file in a shared bucket, keeps a copy and
+        returns a short-lived download link for that copy. Refusals carry a
+        stable code in "error".
+      requestBody:
+        content:
+          application/json:
+            schema: ExportSharedBucketObjectRequest
+      responses:
+        200:
+          description: Returns the download link.
+          content:
+            application/json:
+              schema: ExportSharedBucketObjectResponse
+    """
+    body = request.get_json()
+    export_request = schemas.ExportSharedBucketObjectRequest().load(body)
+    export_entity = entities.ExportSharedBucketObject(
+        **export_request, caller=getattr(g, "caller", None)
+    )
+
+    result = export.export_object(export_entity)
+
+    return schemas.ExportSharedBucketObjectResponse().dump(result), 200
+
+
+@sharing_management_bp.get("/export/settings")
+@validate_token
+def get_export_settings():
+    """Export settings for the file manager.
+    ---
+    get:
+      tags:
+        - sharing_management
+      description: Whether export is on, the accepted extensions, the size cap
+        and the link lifetime.
+      responses:
+        200:
+          description: Returns the export settings.
+          content:
+            application/json:
+              schema: ExportSettings
+    """
+    return schemas.ExportSettings().dump(export.export_settings()), 200
 
 
 @sharing_management_bp.get("/<bucket_name>")

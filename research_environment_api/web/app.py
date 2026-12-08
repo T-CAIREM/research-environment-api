@@ -37,7 +37,9 @@ def persist_apispec(app: Flask) -> APISpec:
 def create_app():
     app = Flask(__name__)
     app.config.from_mapping(build_config())
-    allowed_origins = environ.get("GCP_CORS_ALLOWED_ORIGINS", "http://localhost:3000").split(",")
+    allowed_origins = environ.get(
+        "GCP_CORS_ALLOWED_ORIGINS", "http://localhost:3000"
+    ).split(",")
     app.config["CORS_ALLOWED_ORIGINS"] = allowed_origins
     CORS(app, origins=allowed_origins, supports_credentials=True)
 
@@ -55,7 +57,9 @@ def create_app():
     from research_environment_api.web.monitoring_management import (
         monitoring_management_bp,
     )
-    from research_environment_api.web.admin_panel_management import admin_panel_management_bp
+    from research_environment_api.web.admin_panel_management import (
+        admin_panel_management_bp,
+    )
     from research_environment_api.web.healthcheck import healthcheck_management_bp
 
     app.register_blueprint(identity_management_bp, url_prefix="/identity")
@@ -68,6 +72,14 @@ def create_app():
     app.register_blueprint(monitoring_management_bp, url_prefix="/monitoring")
     app.register_blueprint(admin_panel_management_bp, url_prefix="/admin")
     app.register_blueprint(healthcheck_management_bp, url_prefix="/")
+
+    from research_environment_api.modules.workspace_management.ownership import (
+        OwnershipError,
+    )
+
+    @app.errorhandler(OwnershipError)
+    def handle_ownership_error(error):
+        return error.to_dict(), error.status
 
     cache.init_app(app)
 

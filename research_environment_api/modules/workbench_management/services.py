@@ -1,3 +1,4 @@
+import uuid
 import random
 import string
 from datetime import datetime, timedelta, timezone
@@ -448,6 +449,23 @@ def get_workbench_notifications(
         ]
 
         return {"notifications": notifications}
+
+
+def get_collaborator_record_workspace(notification_id: str):
+    """The workspace of a collaborator record (notification), or None."""
+    try:
+        uuid.UUID(str(notification_id))
+    except ValueError:
+        return None
+    with app.database_session() as session:
+        row = (
+            session.query(
+                workbench_models.WorkbenchCollaboratorData.workspace_project_id
+            )
+            .filter_by(id=notification_id)
+            .first()
+        )
+    return row[0] if row else None
 
 
 def mark_notification_as_viewed(notification_id: str):

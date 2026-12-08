@@ -1,6 +1,14 @@
+import uuid
+
+from flask import request
+from sqlalchemy.exc import NoResultFound
+
 from research_environment_api.modules.monitoring_management import monitoring
+from research_environment_api.modules.workspace_management import ownership
 from research_environment_api.web.decorators import validate_token
 from research_environment_api.web.workflow import schemas, workflow_bp
+
+WORKFLOW_NOT_FOUND = {"error": "not_found", "message": "The workflow does not exist."}
 
 
 @workflow_bp.get("/<workflow_id>")
@@ -24,7 +32,18 @@ def get_workflow(workflow_id: str):
             application/json:
               schema: Workflow
     """
-    workflow = monitoring.get_workflow(workflow_id)
+    try:
+        uuid.UUID(workflow_id)
+        workflow = monitoring.get_workflow(workflow_id)
+    except (ValueError, NoResultFound):
+        return WORKFLOW_NOT_FOUND, 404
+    # When given, only the user the workflow was started for may read it;
+    # required when ACTING_USER_REQUIRED is on.
+    user_email = ownership.require_acting_user(
+        request.args.get("user_email"), "Workflow lookup"
+    )
+    if user_email and (workflow.invoker_email or "").lower() != user_email.lower():
+        return WORKFLOW_NOT_FOUND, 404
     serialized_workflow = schemas.Workflow().dump(workflow)
     return serialized_workflow, 200
 

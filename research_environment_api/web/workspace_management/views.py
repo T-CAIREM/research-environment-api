@@ -1,7 +1,11 @@
 from flask import request
 from collections import defaultdict
 
-from research_environment_api.modules.workspace_management import entities, services
+from research_environment_api.modules.workspace_management import (
+    entities,
+    ownership,
+    services,
+)
 from research_environment_api.web.decorators import validate_token
 from research_environment_api.modules.monitoring_management import (
     entities as monitoring_entities,
@@ -38,6 +42,10 @@ def create_workspace():
     """
     body = request.get_json()
     workspace_creation_request = schemas.WorkspaceCreationRequest().load(body)
+    ownership.require_billing_account_user(
+        workspace_creation_request["billing_account_id"],
+        workspace_creation_request["user_email"],
+    )
     workspace_creation_entity = entities.WorkspaceCreation(**workspace_creation_request)
 
     workbench_activity_id = services.create_workspace(workspace_creation_entity)
@@ -70,6 +78,10 @@ def delete_workspace():
     """
     body = request.get_json()
     workspace_deletion_request = schemas.WorkspaceDeletionRequest().load(body)
+    ownership.require_workspace_owner(
+        workspace_deletion_request["workspace_project_id"],
+        workspace_deletion_request["user_email"],
+    )
     workspace_deletion_entity = entities.WorkspaceDeletion(**workspace_deletion_request)
 
     workbench_activity_id = services.delete_workspace(workspace_deletion_entity)
@@ -142,6 +154,10 @@ def create_shared_workspace():
     shared_workspace_creation_request = schemas.SharedWorkspaceCreationRequest().load(
         body
     )
+    ownership.require_billing_account_user(
+        shared_workspace_creation_request["billing_account_id"],
+        shared_workspace_creation_request["user_email"],
+    )
     shared_workspace_creation_entity = entities.SharedWorkspaceCreation(
         **shared_workspace_creation_request
     )
@@ -178,6 +194,10 @@ def delete_shared_workspace():
     """
     body = request.get_json()
     workspace_deletion_request = schemas.SharedWorkspaceDeletionRequest().load(body)
+    ownership.require_shared_workspace_owner(
+        workspace_deletion_request["workspace_project_id"],
+        workspace_deletion_request["user_email"],
+    )
     workspace_deletion_entity = entities.SharedWorkspaceDeletion(
         **workspace_deletion_request
     )
@@ -252,6 +272,11 @@ def list_workspace_quotas(workspace_project_id: str):
                 type: array
                 items: dict
     """
+    user_email = ownership.require_acting_user(
+        request.args.get("user_email"), "Quota lookup"
+    )
+    if user_email:
+        ownership.require_workspace_owner(workspace_project_id, user_email)
     regions = list(constants.AVAILABLE_ZONES.keys())
     workspace_list_quotas_query_entity = monitoring_entities.BaseQuotaMetricsEntity(
         workspace_project_id=workspace_project_id
@@ -305,6 +330,17 @@ def update_workspace_billing_account():
         "workspace_project_id"
     ]
     billing_account_id = update_workspace_billing_account_request["billing_account_id"]
+    user_email = ownership.require_acting_user(
+        update_workspace_billing_account_request.get("user_email"), "Billing change"
+    )
+    if user_email:
+        allowed = ownership.require_billing_change_allowed(
+            workspace_project_id, user_email
+        )
+        ownership.require_billing_account_user(billing_account_id, user_email)
+        # Last step before the write: the billing state the change was
+        # allowed for must still be the workspace's state.
+        ownership.require_billing_unchanged(workspace_project_id, allowed)
 
     services.update_workspace_billing_account(workspace_project_id, billing_account_id)
 

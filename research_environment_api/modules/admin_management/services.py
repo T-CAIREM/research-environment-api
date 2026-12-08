@@ -63,7 +63,9 @@ def destroy_event_workbenches(
                 )
 
 
-def stop_event_workbenches(workbenches_with_events: Iterable[tuple[str, Workbench]], event_slug: str):
+def stop_event_workbenches(
+    workbenches_with_events: Iterable[tuple[str, Workbench]], event_slug: str
+):
     for gcp_project_id, workbench in workbenches_with_events:
         if workbench.associated_event == event_slug:
             user_email = f"{workbench.workbench_owner_username}@healthdatanexus.ai"
@@ -75,9 +77,7 @@ def stop_event_workbenches(workbenches_with_events: Iterable[tuple[str, Workbenc
             )
             workbench_type = workbench.type
             if workbench_type == WorkbenchType.JUPYTER:
-                schedulers.stop_jupyter_workbench(
-                    workbench_stop_entity
-                )
+                schedulers.stop_jupyter_workbench(workbench_stop_entity)
             elif workbench_type == WorkbenchType.COLLABORATIVE:
                 schedulers.stop_collaborative_workbench(workbench_stop_entity)
             elif workbench_type == WorkbenchType.RSTUDIO:
