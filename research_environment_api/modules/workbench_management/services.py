@@ -459,7 +459,9 @@ def get_collaborator_record_workspace(notification_id: str):
         return None
     with app.database_session() as session:
         row = (
-            session.query(workbench_models.WorkbenchCollaboratorData.workspace_project_id)
+            session.query(
+                workbench_models.WorkbenchCollaboratorData.workspace_project_id
+            )
             .filter_by(id=notification_id)
             .first()
         )
