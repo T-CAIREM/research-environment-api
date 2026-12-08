@@ -10,6 +10,7 @@ import gzip
 import io
 import json
 import os
+import pathlib
 import pickle
 import random
 import struct
@@ -24,6 +25,7 @@ import pytest
 from research_environment_api.modules.sharing_management import export_validators as v
 from research_environment_api.modules.sharing_management.exceptions import (
     ContentRefusedError,
+    NotCheckableError,
     SharingError,
     SignatureMismatchError,
 )
@@ -163,7 +165,34 @@ class TestSafetensors:
 
     def test_header_cap(self):
         big = {"__metadata__": {"x": "y" * (LIMITS.header_max_bytes + 10)}}
-        refused(".safetensors", safetensors_bytes(big, b""), SignatureMismatchError)
+        error = refused(".safetensors", safetensors_bytes(big, b""), NotCheckableError)
+        assert error.extra["detail"] == "header too large to check"
+
+    def test_metadata_is_capped_and_checked(self):
+        tensors = {"w": {"dtype": "F32", "shape": [4], "data_offsets": [0, 16]}}
+        big = {
+            **tensors,
+            "__metadata__": {"notes": "x" * (LIMITS.metadata_text_max_bytes + 1)},
+        }
+        error = refused(
+            ".safetensors", safetensors_bytes(big, noise(16)), ContentRefusedError
+        )
+        assert error.extra["detail"] == "metadata too large"
+        rows = {**tensors, "__metadata__": {"notes": CSV[:20_000].decode()}}
+        error = refused(
+            ".safetensors", safetensors_bytes(rows, noise(16)), ContentRefusedError
+        )
+        assert "rows of values" in error.extra["detail"]
+
+    def test_newer_dtypes_and_extra_dtypes(self):
+        f4 = {"w": {"dtype": "F4", "shape": [8, 16], "data_offsets": [0, 64]}}
+        assert validate(".safetensors", safetensors_bytes(f4, noise(64)))
+        custom = {"w": {"dtype": "X12", "shape": [4], "data_offsets": [0, 6]}}
+        refused(
+            ".safetensors", safetensors_bytes(custom, noise(6)), SignatureMismatchError
+        )
+        limits = v.Limits(extra_safetensors_dtypes=(("X12", 12),))
+        assert validate(".safetensors", safetensors_bytes(custom, noise(6)), limits)
 
 
 # --------------------------------------------------------------------------
@@ -232,9 +261,24 @@ def field(number, payload):
     return varint(number << 3 | 2) + varint(len(payload)) + payload
 
 
+def tensor(payload, name=b"w"):
+    """A TensorProto: dims, data_type FLOAT, name, raw_data."""
+    return (
+        b"\x08"
+        + varint(len(payload) // 4)
+        + b"\x10\x01"
+        + field(8, name)
+        + field(9, payload)
+    )
+
+
 def onnx_bytes(graph=None, trailing=b""):
     if graph is None:
-        graph = field(1, b"\x0a\x01x") * 3 + field(2, b"g") + field(5, noise(256))
+        graph = (
+            field(1, field(1, b"x") + field(2, b"y") + field(4, b"Relu"))
+            + field(2, b"g")
+            + field(5, tensor(noise(256)))
+        )
     out = b"\x08\x08" + field(2, b"pytorch") + field(7, graph) + field(8, b"\x10\x11")
     return out + trailing
 
@@ -258,8 +302,30 @@ class TestOnnx:
         refused(".onnx", data, SignatureMismatchError)
 
     def test_text_in_an_initializer(self):
-        graph = field(2, b"g") + field(5, CSV)
+        graph = field(2, b"g") + field(5, tensor(CSV))
         refused(".onnx", onnx_bytes(graph), ContentRefusedError)
+
+    def test_initializer_that_is_not_a_tensor(self):
+        refused(
+            ".onnx",
+            onnx_bytes(field(2, b"g") + field(5, noise(256))),
+            SignatureMismatchError,
+        )
+
+    def test_free_text_is_capped_and_checked(self):
+        doc = field(6, b"x" * (LIMITS.metadata_text_max_bytes + 1))
+        refused(
+            ".onnx",
+            b"\x08\x08" + doc + field(7, field(2, b"g")) + field(8, b"\x10\x11"),
+            ContentRefusedError,
+        )
+        rows = field(6, CSV[:20_000])
+        error = refused(
+            ".onnx",
+            b"\x08\x08" + rows + field(7, field(2, b"g")) + field(8, b"\x10\x11"),
+            ContentRefusedError,
+        )
+        assert "rows of values" in error.extra["detail"]
 
 
 # --------------------------------------------------------------------------
@@ -391,8 +457,15 @@ class TestPytorch:
     def test_state_dict_archive(self, fake):
         assert validate(".pt", torch_zip(fake)).format == "pytorch"
 
-    def test_deflated_archive(self, fake):
-        assert validate(".pth", torch_zip(fake, compression=zipfile.ZIP_DEFLATED))
+    def test_compressed_tensor_data_is_refused(self, fake):
+        """PyTorch stores tensor data uncompressed; a compressed data member is
+        not what it writes."""
+        error = refused(
+            ".pth",
+            torch_zip(fake, compression=zipfile.ZIP_DEFLATED),
+            SignatureMismatchError,
+        )
+        assert error.extra["detail"] == "tensor data member is compressed"
 
     def test_extra_member(self, fake):
         refused(
@@ -486,12 +559,9 @@ class TestPickle:
         refused(".pkl", payload, ContentRefusedError)  # judged, never run
 
 
-def joblib_with_array(raw):
-    return (
-        b"\x80\x04\x8c\x14sklearn.linear_model\x94\x8c\x12LogisticRegression\x94\x93\x94)"
-        b"\x81\x94}\x94\x8c\x05coef_\x94\x8c\x13joblib.numpy_pickle\x94"
-        b"\x8c\x11NumpyArrayWrapper\x94\x93\x94)\x81\x94}\x94b" + raw
-    )
+GENUINE = (
+    pathlib.Path(__file__).resolve().parents[2] / "fixtures" / "export_files" / "model"
+)
 
 
 class TestJoblib:
@@ -502,8 +572,18 @@ class TestJoblib:
     def test_compressed(self, fake, compress):
         assert validate(".joblib", compress(model_pickle(fake)))
 
-    def test_array_after_the_model_class(self):
-        assert validate(".joblib", joblib_with_array(noise(4096)))
+    def test_arrays_are_followed_to_the_end(self):
+        """Raw array data is skipped by shape and dtype and the walk goes on to
+        STOP; data written after an array is still judged."""
+        data = (GENUINE / "jl_rf_true.joblib").read_bytes()
+        assert validate(".joblib", data)
+        refused(".joblib", data + b"\x00", SignatureMismatchError)
+
+    def test_array_padding_must_be_padding(self):
+        data = bytearray((GENUINE / "jl_lr.joblib").read_bytes())
+        at = data.find(b"\xff" * 8)
+        data[at : at + 8] = b"1,2,3\n4,"
+        refused(".joblib", bytes(data))
 
     def test_compressed_data_frame(self, fake):
         refused(".joblib", zlib.compress(frame_pickle(fake)), ContentRefusedError)
@@ -517,7 +597,8 @@ class TestJoblib:
         )
 
     def test_lz4(self):
-        refused(".joblib", b"\x04\x22\x4d\x18" + b"\x00" * 100, ContentRefusedError)
+        assert validate(".joblib", (GENUINE / "jl_rf_lz4.joblib").read_bytes())
+        refused(".joblib", b"\x04\x22\x4d\x18" + b"\x00" * 100, SignatureMismatchError)
 
     def test_compressed_text(self):
         refused(".joblib", gzip.compress(b"id,age\n1,2\n"), SignatureMismatchError)
@@ -658,7 +739,21 @@ class TestRds:
         refused(".rds", rds(root), ContentRefusedError)
 
     def test_ascii_format(self):
-        refused(".rds", gzip.compress(b"A\n3\n263168\n197888\n"), ContentRefusedError)
+        refused(".rds", gzip.compress(b"A\n3\n263168\n197888\n"), NotCheckableError)
+
+    def test_text_late_in_a_compressed_stream(self):
+        """A long string after other data is sampled in the decompressed stream
+        and checked where it starts."""
+        doubles = i32(14) + i32(512) + noise(4096)
+        root = (
+            i32(19 | OBJ | ATTR)
+            + i32(2)
+            + doubles
+            + strs([CSV.decode()])
+            + attrs([("class", strs(["lm"]))])
+        )
+        refused(".rds", rds(root), ContentRefusedError)
+        refused(".rds", rds(root, lambda b: b), ContentRefusedError)
 
     def test_not_r(self):
         refused(".rds", gzip.compress(b"id,age\n1,2\n"), SignatureMismatchError)
@@ -669,39 +764,94 @@ class TestRds:
 # --------------------------------------------------------------------------
 
 
-def bounded(extension, data, limits=v.Limits()):
+def bounded(extension, data, limits=v.Limits(), detail=None):
+    """Seconds taken to refuse; with ``detail``, the refusal must be that
+    bound (not an earlier check)."""
     start = time.monotonic()
-    with pytest.raises(SharingError):
+    with pytest.raises(SharingError) as info:
         validate(extension, data, limits)
+    if detail is not None:
+        assert info.value.extra["detail"] == detail
     return time.monotonic() - start
 
 
 class TestBounds:
     def test_memo_flood(self):
-        assert bounded(".pkl", b"\x80\x04" + b"\x94" * (3 * 1024 * 1024)) < 10
+        data = b"\x80\x04" + b"\x94" * (3 * 1024 * 1024)
+        assert bounded(".pkl", data, detail="too many pickle opcodes to check") < 10
 
     def test_compressed_memo_flood(self):
         data = zlib.compress(b"\x80\x04" + b"\x94" * (64 * 1024 * 1024), 9)
-        assert bounded(".joblib", data) < 10
+        assert bounded(".joblib", data, detail="too many pickle opcodes to check") < 10
 
     def test_rds_item_flood(self):
         n = 2_000_000
         body = b"X\n" + struct.pack(">iiii", 3, 0x040300, 0x030500, 5) + b"UTF-8"
         body += struct.pack(">ii", 19, n) + struct.pack(">i", 254) * n
-        assert bounded(".rds", gzip.compress(body, 9)) < 15
+        assert (
+            bounded(
+                ".rds", gzip.compress(body, 9), detail="too many R objects to check"
+            )
+            < 15
+        )
 
     def test_safetensors_header_cap(self):
         hdr = b"[" + b"[]," * (3 * 1024 * 1024) + b"[]]"
-        assert bounded(".safetensors", struct.pack("<Q", len(hdr)) + hdr + b"\x00") < 2
+        data = struct.pack("<Q", len(hdr)) + hdr + b"\x00"
+        assert bounded(".safetensors", data, detail="header too large to check") < 2
 
     def test_read_budget(self):
         data = safetensors_bytes(
             {"w": {"dtype": "U8", "shape": [len(CSV)], "data_offsets": [0, len(CSV)]}},
             CSV,
         )
-        with pytest.raises(ContentRefusedError) as info:
+        with pytest.raises(NotCheckableError) as info:
             validate(".safetensors", data, v.Limits(read_budget_bytes=100))
-        assert "read budget" in info.value.extra["detail"]
+        assert info.value.extra["detail"] == "read budget exceeded"
+
+    def test_read_count(self):
+        size = 1024 * 1024
+        tensors = {"w": {"dtype": "U8", "shape": [size], "data_offsets": [0, size]}}
+        data = safetensors_bytes(tensors, noise(size))
+        with pytest.raises(NotCheckableError) as info:
+            validate(".safetensors", data, v.Limits(max_reads=3))
+        assert info.value.extra["detail"] == "too many reads"
+
+    def test_shape_product_exits_early(self):
+        n = 190_000
+        hdr = json.dumps(
+            {"w": {"dtype": "U8", "shape": [2**62] * 16, "data_offsets": [0, 1]}}
+        ).encode()
+        started = time.monotonic()
+        refused(
+            ".safetensors",
+            struct.pack("<Q", len(hdr)) + hdr + b"\x00",
+            SignatureMismatchError,
+        )
+        hdr = json.dumps(
+            {"w": {"dtype": "U8", "shape": [2] * n, "data_offsets": [0, 1]}}
+        ).encode()
+        refused(
+            ".safetensors",
+            struct.pack("<Q", len(hdr)) + hdr + b"\x00",
+            SignatureMismatchError,
+        )
+        assert time.monotonic() - started < 2
+
+    def test_many_gguf_tensors(self):
+        data = b"GGUF" + struct.pack("<IQQ", 3, 1_000_000, 0) + b"\x00" * 64
+        error = refused(".gguf", data, NotCheckableError)
+        assert "too many tensors" in error.extra["detail"]
+
+    def test_many_zip_members(self):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            for i in range(30):
+                z.writestr(f"a/data/{i}", b"\x00" * 8)
+        error = refused(
+            ".pt", buf.getvalue(), NotCheckableError, v.Limits(max_zip_entries=10)
+        )
+        assert error.extra["detail"] == "too many archive members to check"
 
 
 def test_ranged_reads_on_a_large_sparse_object():

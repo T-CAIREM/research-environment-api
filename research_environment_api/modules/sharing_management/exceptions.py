@@ -84,3 +84,13 @@ class ExportBusyError(SharingError):
     code = "export_busy"
     status = 503
     default_message = "Exports are busy right now; try again in a moment."
+
+
+class NotCheckableError(SharingError):
+    """The file could not be checked within the validator's limits (time,
+    reads, size of the structure, unsupported variant). Not a finding about
+    the file's content."""
+
+    code = "not_checkable"
+    status = 422
+    default_message = "This file could not be checked for export."

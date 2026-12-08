@@ -25,6 +25,8 @@ DEFAULT_HEADER_MAX_BYTES = 4 * 1024**2
 DEFAULT_READ_BUDGET_BYTES = 256 * 1024**2
 DEFAULT_VALIDATOR_MEMORY_BYTES = 768 * 1024**2
 DEFAULT_VALIDATION_SLOTS = 1
+DEFAULT_COPY_ALLOWANCE_SECONDS = 1800
+DEFAULT_MAX_READS = 20_000
 DEFAULT_VALIDATION_SLOT_WAIT_SECONDS = 5
 DEFAULT_VALIDATOR_TIMEOUT_SECONDS = 60
 
@@ -67,6 +69,10 @@ class ExportConfig:
     validation_slots: int = DEFAULT_VALIDATION_SLOTS
     validation_slot_wait_seconds: int = DEFAULT_VALIDATION_SLOT_WAIT_SECONDS
     validation_lock_dir: str = ""
+    copy_allowance_seconds: int = DEFAULT_COPY_ALLOWANCE_SECONDS
+    max_reads: int = DEFAULT_MAX_READS
+    extra_safetensors_dtypes: tuple = ()
+    extra_ggml_types: tuple = ()
     model_modules: tuple = ()
 
     @property
@@ -152,11 +158,32 @@ def load() -> ExportConfig:
             "MODEL_EXPORT_VALIDATION_SLOT_WAIT_SECONDS",
             DEFAULT_VALIDATION_SLOT_WAIT_SECONDS,
         ),
+        copy_allowance_seconds=_int(
+            "MODEL_EXPORT_COPY_ALLOWANCE_SECONDS", DEFAULT_COPY_ALLOWANCE_SECONDS
+        ),
+        max_reads=_int("MODEL_EXPORT_MAX_READS", DEFAULT_MAX_READS),
+        extra_safetensors_dtypes=_pairs("MODEL_EXPORT_SAFETENSORS_EXTRA_DTYPES", 2),
+        extra_ggml_types=_pairs("MODEL_EXPORT_GGUF_EXTRA_TYPES", 3),
         validation_lock_dir=(
             environ.get("MODEL_EXPORT_VALIDATION_LOCK_DIR", "").strip()
             or tempfile.gettempdir()
         ),
     )
+
+
+def _pairs(name: str, width: int) -> tuple:
+    """ "A:1,B:2" -> (("A", 1), ("B", 2)); entries of ``width`` colon-separated
+    parts, the first kept as text, the rest as integers."""
+    out = []
+    for item in (environ.get(name) or "").split(","):
+        parts = [p.strip() for p in item.split(":")]
+        if len(parts) != width or not all(parts):
+            continue
+        try:
+            out.append((parts[0], *[int(p) for p in parts[1:]]))
+        except ValueError:
+            raise ValueError(f"{name} entries must be NAME:number, got {item!r}")
+    return tuple(out)
 
 
 def _modules() -> tuple:
@@ -178,5 +205,8 @@ def validator_limits(cfg: "ExportConfig"):
         scan_bytes=cfg.content_scan_bytes,
         header_max_bytes=cfg.header_max_bytes,
         read_budget_bytes=cfg.read_budget_bytes,
+        max_reads=cfg.max_reads,
         model_modules=cfg.model_modules,
+        extra_safetensors_dtypes=cfg.extra_safetensors_dtypes,
+        extra_ggml_types=cfg.extra_ggml_types,
     )

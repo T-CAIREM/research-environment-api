@@ -564,7 +564,7 @@ class TestIsolatedRun:
         )
 
         data = safetensors_bytes()
-        with pytest.raises(exceptions.ContentRefusedError) as info:
+        with pytest.raises(exceptions.NotCheckableError) as info:
             export_runner.run_validator(
                 ".safetensors",
                 len(data),
