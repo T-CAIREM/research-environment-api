@@ -30,7 +30,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from google.api_core import exceptions as google_exceptions
-from sqlalchemy import func, text
+from sqlalchemy import and_, func, or_, text
 
 from research_environment_api.modules.app import app
 from research_environment_api.modules.logger import logger
@@ -183,9 +183,25 @@ class _Record:
 
 
 REISSUED = "reissued"
-# Refusals that do not count towards the per-user refusal budget: limits and
-# the service's own unavailability.
-UNCOUNTED_REFUSALS = ("quota_exceeded", "export_unavailable", "export_busy")
+# Refusals counted towards the per-user refusal budget: findings about the
+# request or the file. Not counted: limits (quota_exceeded), the service's own
+# state (export_unavailable, export_busy) and the validator's own limits
+# (not_checkable: time, reads, size of the structure, unsupported variant).
+COUNTED_REFUSALS = (
+    "format_not_allowed",
+    "signature_mismatch",
+    "content_refused",
+    "too_large",
+    "not_found",
+    "not_authorized",
+    "not_a_shared_bucket",
+)
+UNCOUNTED_REFUSALS = (
+    "quota_exceeded",
+    "export_unavailable",
+    "export_busy",
+    "not_checkable",
+)
 
 
 class RecordNotStoredError(Exception):
@@ -217,6 +233,36 @@ def _window_start(record: _Record, cfg) -> datetime:
     return record.created_at - timedelta(seconds=cfg.user_limit_window_seconds)
 
 
+def _stale_before(record: _Record, cfg) -> datetime:
+    """A pending row older than this was left by a request that cannot still
+    be running (slot wait + validation timeout + copy allowance): it does not
+    block a repeat or count towards the limits."""
+    return record.created_at - timedelta(
+        seconds=cfg.validation_slot_wait_seconds
+        + cfg.validator_timeout_seconds
+        + cfg.copy_allowance_seconds
+    )
+
+
+def _counted(record: _Record, cfg):
+    """Rows that count towards the volume limits: allowed, and pending rows
+    that are not stale."""
+    return or_(
+        models.ExportRecord.decision == ExportDecision.ALLOWED.value,
+        and_(
+            models.ExportRecord.decision == PENDING,
+            models.ExportRecord.created_at >= _stale_before(record, cfg),
+        ),
+    )
+
+
+def _lock(session, key: str):
+    if session.get_bind().dialect.name == "postgresql":
+        session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext(:key))"), {"key": key}
+        )
+
+
 def _check_refusal_budget(record: _Record, cfg):
     if cfg.user_refusal_limit <= 0:
         return
@@ -226,7 +272,7 @@ def _check_refusal_budget(record: _Record, cfg):
             .filter(
                 models.ExportRecord.user_email == record.user_email,
                 models.ExportRecord.decision == ExportDecision.REFUSED.value,
-                ~models.ExportRecord.reason.in_(UNCOUNTED_REFUSALS),
+                models.ExportRecord.reason.in_(COUNTED_REFUSALS),
                 models.ExportRecord.created_at >= _window_start(record, cfg),
             )
             .scalar()
@@ -267,8 +313,15 @@ def _previous_export(record: _Record, cfg):
         ),
         None,
     )
-    in_progress = any(r.decision == PENDING for r in rows)
+    stale = _stale_before(record, cfg)
+    in_progress = any(
+        r.decision == PENDING and _aware(r.created_at) >= stale for r in rows
+    )
     return done, in_progress
+
+
+def _aware(moment: datetime) -> datetime:
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
 
 
 def _reserve(record: _Record, cfg: export_config.ExportConfig):
@@ -279,24 +332,16 @@ def _reserve(record: _Record, cfg: export_config.ExportConfig):
     with app.database_session() as session:
         with session.begin():
             # Locks in a fixed order (user, then bucket): no deadlocks.
-            session.execute(
-                text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
-                {"key": f"model_export:{record.user_email}"},
-            )
+            _lock(session, f"model_export:{record.user_email}")
             if cfg.bucket_limit_bytes > 0:
-                session.execute(
-                    text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
-                    {"key": f"model_export_bucket:{record.bucket_name}"},
-                )
+                _lock(session, f"model_export_bucket:{record.bucket_name}")
                 bucket_bytes = (
                     session.query(
                         func.coalesce(func.sum(models.ExportRecord.size_bytes), 0)
                     )
                     .filter(
                         models.ExportRecord.bucket_name == record.bucket_name,
-                        models.ExportRecord.decision.in_(
-                            [ExportDecision.ALLOWED.value, PENDING]
-                        ),
+                        _counted(record, cfg),
                         models.ExportRecord.created_at >= window_start,
                     )
                     .scalar()
@@ -315,9 +360,7 @@ def _reserve(record: _Record, cfg: export_config.ExportConfig):
                 )
                 .filter(
                     models.ExportRecord.user_email == record.user_email,
-                    models.ExportRecord.decision.in_(
-                        [ExportDecision.ALLOWED.value, PENDING]
-                    ),
+                    _counted(record, cfg),
                     models.ExportRecord.created_at >= window_start,
                 )
                 .one()
