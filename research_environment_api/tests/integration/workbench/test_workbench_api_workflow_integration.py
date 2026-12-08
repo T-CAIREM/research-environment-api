@@ -21,9 +21,16 @@ What we don't validate
 - long-running async/polling behavior (we patch follow-up tasks in eager mode)
 """
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+
+from research_environment_api.modules.workspace_management import ownership
+
+# The checks themselves, before the suite's autouse fixture replaces them.
+REAL_REQUIRE_WORKSPACE_OWNER = ownership.require_workspace_owner
+REAL_REQUIRE_TO_STOP = ownership.require_workspace_owner_to_stop
 
 
 class TestWorkbenchWorkflowIntegration:
@@ -485,6 +492,96 @@ class TestWorkbenchWorkflowIntegration:
             response.json["workflow_id"],
             expected_build_type_value="workbench_stop",
         )
+
+    # ---------------------------------------------------------------------
+    # Owner check on stop and destroy, with the creation record read from
+    # this database (only the Resource Manager project is supplied)
+    # ---------------------------------------------------------------------
+
+    @pytest.fixture
+    def real_owner_check(self, mocker, monkeypatch):
+        from research_environment_api.modules.app import app as core_app
+
+        monkeypatch.setenv("WORKSPACE_OWNER_RECORD_MODE", "enforce")
+        mocker.patch.object(
+            ownership, "require_workspace_owner", REAL_REQUIRE_WORKSPACE_OWNER
+        )
+        mocker.patch.object(
+            ownership, "require_workspace_owner_to_stop", REAL_REQUIRE_TO_STOP
+        )
+        project = SimpleNamespace(
+            name="projects/123456789",
+            state=SimpleNamespace(name="ACTIVE"),
+            parent=ownership._folder(core_app.config.workbenches_parent_project_id),
+            labels={ownership.OWNER_LABEL: "owner"},
+        )
+        mocker.patch.object(ownership, "_get_project", return_value=project)
+
+    @staticmethod
+    def _creation_record(db_session, workspace, invoker):
+        from research_environment_api.background.enums import BuildType
+        from research_environment_api.modules.monitoring_management.models import (
+            WorkbenchActivity,
+        )
+
+        db_session.add(
+            WorkbenchActivity(
+                invoker_email=invoker,
+                workspace_id=workspace,
+                build_type=BuildType.WORKSPACE_CREATION,
+            )
+        )
+        db_session.flush()
+
+    @pytest.mark.parametrize("record", [None, "owner@example.com"])
+    def test_stop_checks_the_owner(
+        self, client, db_session, mock_gcp_clients, real_owner_check, record
+    ):
+        """Enforce mode: the labelled owner may stop with a creation record or
+        with none."""
+        workspace = "test-project-stop-owner"
+        if record:
+            self._creation_record(db_session, workspace, record)
+        response = client.put(
+            "/workbench/stop",
+            json={
+                "workbench_type": "jupyter",
+                "workspace_project_id": workspace,
+                "user_email": "owner@example.com",
+                "workbench_resource_id": "workbench-abc",
+            },
+        )
+        assert response.status_code == 200
+
+    def test_stop_refuses_when_the_record_names_another_user(
+        self, client, db_session, mock_gcp_clients, real_owner_check
+    ):
+        workspace = "test-project-stop-other"
+        self._creation_record(db_session, workspace, "other@example.com")
+        response = client.put(
+            "/workbench/stop",
+            json={
+                "workbench_type": "jupyter",
+                "workspace_project_id": workspace,
+                "user_email": "owner@example.com",
+                "workbench_resource_id": "workbench-abc",
+            },
+        )
+        assert response.status_code == 403
+
+    def test_destroy_needs_the_creation_record(
+        self, client, db_session, mock_gcp_clients, real_owner_check
+    ):
+        workspace = "test-project-destroy-owner"
+        body = {
+            "workbench_type": "jupyter",
+            "workspace_project_id": workspace,
+            "user_email": "owner@example.com",
+            "workbench_resource_id": "workbench-abc",
+        }
+        assert client.delete("/workbench/destroy", json=body).status_code == 403
+        self._creation_record(db_session, workspace, "owner@example.com")
+        assert client.delete("/workbench/destroy", json=body).status_code == 200
 
     def test_stop_rstudio_workbench_integration(
         self, client, db_session, mock_gcp_clients
