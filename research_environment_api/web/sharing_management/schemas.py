@@ -138,6 +138,7 @@ class ExportRequestView(Schema):
     requested_at = fields.Str(allow_none=True)
     hold_expires_at = fields.Str(allow_none=True)
     reviewed_at = fields.Str(allow_none=True)
+    link_window_ends_at = fields.Str(allow_none=True)
     deny_reason = fields.Str(allow_none=True)
     error = fields.Str(allow_none=True)
 

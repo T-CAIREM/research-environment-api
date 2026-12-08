@@ -28,6 +28,7 @@ from research_environment_api.modules.logger import logger
 from research_environment_api.modules.sharing_management import (
     access,
     export,
+    export_config,
     models,
 )
 from research_environment_api.modules.sharing_management.enums import (
@@ -123,6 +124,10 @@ def requester_view(row) -> dict:
         view["hold_expires_at"] = _iso(row.hold_expires_at)
     if row.decision in (RELEASED, DENIED):
         view["reviewed_at"] = _iso(row.reviewed_at)
+    if row.decision == RELEASED and row.reviewed_at is not None:
+        view["link_window_ends_at"] = _iso(
+            export._aware(row.reviewed_at) + timedelta(seconds=_link_window_seconds())
+        )
     if row.decision == DENIED:
         view["deny_reason"] = row.deny_reason
     if row.decision == ExportDecision.REFUSED.value:
@@ -336,9 +341,19 @@ def complete_copy(export_id) -> str:
     return record.decision
 
 
+def _link_window_seconds() -> int:
+    try:
+        return export._load_config().released_link_window_seconds
+    except ExportUnavailableError:
+        return export_config.DEFAULT_RELEASED_LINK_WINDOW_SECONDS
+
+
 def expire_holds() -> int:
-    """Mark every pending_release record past its hold deadline as expired."""
+    """Mark as expired every pending_release record past its hold deadline,
+    and every released record whose link window
+    (MODEL_EXPORT_RELEASED_LINK_WINDOW_SECONDS from release) has ended."""
     now = _now()
+    window_start = now - timedelta(seconds=_link_window_seconds())
     expired = []
     try:
         with app.database_session() as session:
@@ -346,8 +361,16 @@ def expire_holds() -> int:
                 rows = (
                     session.query(models.ExportRecord)
                     .filter(
-                        models.ExportRecord.decision == PENDING_RELEASE,
-                        models.ExportRecord.hold_expires_at <= now,
+                        or_(
+                            and_(
+                                models.ExportRecord.decision == PENDING_RELEASE,
+                                models.ExportRecord.hold_expires_at <= now,
+                            ),
+                            and_(
+                                models.ExportRecord.decision == RELEASED,
+                                models.ExportRecord.reviewed_at <= window_start,
+                            ),
+                        )
                     )
                     .with_for_update(skip_locked=True)
                     .all()

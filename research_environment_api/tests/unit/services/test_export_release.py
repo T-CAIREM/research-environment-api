@@ -522,3 +522,25 @@ class TestUnreleasedCopies:
         assert (denied, "delete_copy") in actions
         assert (kept, "delete_copy") not in actions
         assert export_release.delete_unreleased_copies() == 0  # done once
+
+
+class TestReleasedLinkWindow:
+    def test_released_request_expires_after_its_link_window(
+        self, hold, bucket, engine, monkeypatch, caplog_events
+    ):
+        export_id = held(bucket)["export_id"]
+        export_release.release(STAFF, export_id)
+        view = export_release.get_request(export_id, OWNER)
+        assert view["state"] == "released" and view["link_window_ends_at"]
+        assert export_release.issue_link(export_id, OWNER)["signed_url"]
+        monkeypatch.setenv("MODEL_EXPORT_RELEASED_LINK_WINDOW_SECONDS", "60")
+        with Session(engine) as session, session.begin():
+            row = session.query(models.ExportRecord).one()
+            row.reviewed_at = datetime.now(timezone.utc) - timedelta(seconds=61)
+        with pytest.raises(exceptions.ExportNotReleasedError) as error:
+            export_release.issue_link(export_id, OWNER)
+        assert error.value.extra["state"] == "expired"
+        assert rows(engine)[0].decision == "expired"
+        actions = sorted(a.action for a in rows(engine, models.ExportActionRecord))
+        assert actions == ["expire", "link", "release"]
+        assert [e["transition"] for e in events(caplog_events)][-1] == "expired"

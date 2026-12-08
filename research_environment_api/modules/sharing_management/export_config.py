@@ -49,6 +49,7 @@ DEFAULT_USER_LIMIT_BYTES_HELD = 200 * 1024**3
 DEFAULT_HELD_LINK_SECONDS = 4 * 3600
 DEFAULT_HELD_COPY_ALLOWANCE_SECONDS = 4 * 3600
 DEFAULT_UNRELEASED_COPY_DAYS = 0
+DEFAULT_RELEASED_LINK_WINDOW_SECONDS = 14 * 86400
 DEFAULT_MAX_PENDING_PER_USER = 5
 DEFAULT_STAFF_LINK_SECONDS = 300
 RELEASE_MODES = ("hold_all", "auto")
@@ -142,6 +143,7 @@ class ExportConfig:
     held_link_seconds: int = DEFAULT_HELD_LINK_SECONDS
     held_copy_allowance_seconds: int = DEFAULT_HELD_COPY_ALLOWANCE_SECONDS
     unreleased_copy_days: int = DEFAULT_UNRELEASED_COPY_DAYS
+    released_link_window_seconds: int = DEFAULT_RELEASED_LINK_WINDOW_SECONDS
 
     @property
     def holds_for_release(self) -> bool:
@@ -321,6 +323,10 @@ def load() -> ExportConfig:
         ),
         unreleased_copy_days=_int(
             "MODEL_EXPORT_UNRELEASED_COPY_DAYS", DEFAULT_UNRELEASED_COPY_DAYS
+        ),
+        released_link_window_seconds=_int(
+            "MODEL_EXPORT_RELEASED_LINK_WINDOW_SECONDS",
+            DEFAULT_RELEASED_LINK_WINDOW_SECONDS,
         ),
     )
 
