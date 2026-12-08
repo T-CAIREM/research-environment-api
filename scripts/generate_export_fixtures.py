@@ -28,6 +28,7 @@ def _out(root, kind, name):
 
 
 def torch_files(root):
+    import numpy as np
     import torch
     import torch.nn as nn
 
@@ -78,7 +79,9 @@ def torch_files(root):
         {f"layer{i}.weight": torch.randn(2, 2) for i in range(300)},
         _out(root, "model", "torch_many_tensors.pt"),
     )
-    torch.save(torch.rand(2000, 3), _out(root, "data", "torch_tensor_of_rows.pt"))
+    # A table turned into a tensor keeps NumPy's 64-bit type.
+    table = torch.from_numpy(np.random.rand(2000, 3))
+    torch.save(table, _out(root, "data", "torch_tensor_of_rows.pt"))
 
 
 def safetensors_files(root):
