@@ -1008,10 +1008,11 @@ class Ledger:
             if piece:
                 self.values.append(piece.replace("\\n", "\n").replace("\\r", "\n"))
 
-    def note_unchecked(self, what: str):
-        """A part of the file the checks did not read, for the reviewer."""
-        if what not in self.unchecked:
-            self.unchecked.append(what)
+    def note_unchecked(self, code: str, text: str):
+        """A part of the file the checks did not read, for the reviewer: a
+        stable code and its description."""
+        if all(entry["code"] != code for entry in self.unchecked):
+            self.unchecked.append({"code": code, "text": text})
 
     def summary(self) -> dict:
         """What the checks found and what they covered, for a reviewer."""
@@ -1021,8 +1022,11 @@ class Ledger:
         if checked < self.payload_total:
             unchecked.insert(
                 0,
-                f"numeric payload read in part: {checked} of "
-                f"{self.payload_total} bytes",
+                {
+                    "code": "payload_partly_read",
+                    "text": f"numeric payload read in part: {checked} of "
+                    f"{self.payload_total} bytes",
+                },
             )
         return {
             "text_bytes": self.text_bytes,
@@ -4042,7 +4046,9 @@ class KerasValidator(Validator):
                 charge_json(ledger, parsed, entry.name)
             elif entry.name == self.WEIGHTS:
                 if entry.method == 0:
-                    ledger.note_unchecked("zip CRC of the weights member")
+                    ledger.note_unchecked(
+                        "zip_crc_weights_member", "zip CRC of the weights member"
+                    )
                 weights = _Hdf5(
                     member_reader(reader, entry, limits, self), limits, ledger, self
                 )
@@ -4159,7 +4165,9 @@ class PytorchValidator(Validator):
                 raise _mismatch(self, "tensor data member does not match its storage")
             ledger.payload_range(reader, entry.data_start, entry.data_end)
         if storages:
-            ledger.note_unchecked("zip CRC of the tensor data members")
+            ledger.note_unchecked(
+                "zip_crc_tensor_members", "zip CRC of the tensor data members"
+            )
 
     def _check_legacy(self, reader, limits, ledger):
         stream = Stream(reader)

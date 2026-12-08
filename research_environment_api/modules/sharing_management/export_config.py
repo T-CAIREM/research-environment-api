@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from os import environ
 
 from research_environment_api.modules.logger import logger
+from research_environment_api.modules.sharing_management.enums import ReleaseMode
 
 DEFAULT_ALLOWED_EXTENSIONS = (
     ".pt,.pth,.safetensors,.onnx,.gguf,.h5,.keras,.tflite,.pkl,.joblib,.rds"
@@ -51,8 +52,9 @@ DEFAULT_HELD_COPY_ALLOWANCE_SECONDS = 4 * 3600
 DEFAULT_UNRELEASED_COPY_DAYS = 0
 DEFAULT_RELEASED_LINK_WINDOW_SECONDS = 14 * 86400
 DEFAULT_MAX_PENDING_PER_USER = 5
-DEFAULT_STAFF_LINK_SECONDS = 300
-RELEASE_MODES = ("hold_all", "auto")
+DEFAULT_STAFF_LINK_SECONDS = 4 * 3600
+DEFAULT_REQUEST_BUDGET_SECONDS = 45
+DEFAULT_COPY_QUEUE = "celery"
 
 
 # Settings for which 0 has a meaning: no limit (the per-user and per-bucket
@@ -144,6 +146,16 @@ class ExportConfig:
     held_copy_allowance_seconds: int = DEFAULT_HELD_COPY_ALLOWANCE_SECONDS
     unreleased_copy_days: int = DEFAULT_UNRELEASED_COPY_DAYS
     released_link_window_seconds: int = DEFAULT_RELEASED_LINK_WINDOW_SECONDS
+    request_budget_seconds: int = DEFAULT_REQUEST_BUDGET_SECONDS
+    copy_queue: str = DEFAULT_COPY_QUEUE
+
+    @property
+    def validation_timeout_seconds(self) -> int:
+        """The validator timeout, bounded so that the slot wait and the check
+        fit in MODEL_EXPORT_REQUEST_BUDGET_SECONDS with 5 s for the rest of
+        the request."""
+        room = self.request_budget_seconds - self.validation_slot_wait_seconds - 5
+        return max(1, min(self.validator_timeout_seconds, room))
 
     @property
     def holds_for_release(self) -> bool:
@@ -298,14 +310,12 @@ def load() -> ExportConfig:
         max_pending_per_user=_int(
             "MODEL_EXPORT_MAX_PENDING_PER_USER", DEFAULT_MAX_PENDING_PER_USER
         ),
-        staff=tuple(
-            sorted(
-                {
-                    e.strip().lower()
-                    for e in (environ.get("MODEL_EXPORT_STAFF") or "").split(",")
-                    if e.strip()
-                }
-            )
+        staff=_staff(),
+        request_budget_seconds=_int(
+            "MODEL_EXPORT_REQUEST_BUDGET_SECONDS", DEFAULT_REQUEST_BUDGET_SECONDS
+        ),
+        copy_queue=(
+            environ.get("MODEL_EXPORT_COPY_QUEUE", "").strip() or DEFAULT_COPY_QUEUE
         ),
         staff_link_seconds=_int(
             "MODEL_EXPORT_STAFF_LINK_SECONDS", DEFAULT_STAFF_LINK_SECONDS
@@ -331,16 +341,39 @@ def load() -> ExportConfig:
     )
 
 
+RELEASE_MODES = tuple(mode.value for mode in ReleaseMode)
+_STAFF_ADDRESS = re.compile(r"[^@\s,]+@[^@\s,]+\.[^@\s,]+\Z")
+
+
 def release_mode() -> str:
-    """MODEL_EXPORT_RELEASE_MODE: ``hold_all`` (the default) holds every export
-    that passes the checks for staff release; ``auto`` issues the link at once.
-    Unset, empty or any other value is ``hold_all``; another value is logged."""
+    """MODEL_EXPORT_RELEASE_MODE: ``hold_all`` (unset or empty means this)
+    holds every export that passes the checks for staff release; ``auto``
+    issues the link at once. Any other value is a ConfigurationError (export
+    off)."""
     raw = (environ.get("MODEL_EXPORT_RELEASE_MODE") or "").strip().lower()
-    if raw in RELEASE_MODES:
-        return raw
-    if raw:
-        logger.error("MODEL_EXPORT_RELEASE_MODE %r is not a mode; holding", raw)
-    return "hold_all"
+    if not raw:
+        return ReleaseMode.HOLD_ALL.value
+    if raw not in RELEASE_MODES:
+        raise ConfigurationError(
+            f"MODEL_EXPORT_RELEASE_MODE must be one of {', '.join(RELEASE_MODES)}, "
+            f"got {raw!r}"
+        )
+    return raw
+
+
+def _staff() -> tuple:
+    """MODEL_EXPORT_STAFF: comma-separated addresses of the reviewers."""
+    staff = set()
+    for entry in (environ.get("MODEL_EXPORT_STAFF") or "").split(","):
+        address = entry.strip().lower()
+        if not address:
+            continue
+        if not _STAFF_ADDRESS.match(address):
+            raise ConfigurationError(
+                f"MODEL_EXPORT_STAFF entries must be addresses, got {entry.strip()!r}"
+            )
+        staff.add(address)
+    return tuple(sorted(staff))
 
 
 _DTYPE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]*\Z")
