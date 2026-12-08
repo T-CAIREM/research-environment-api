@@ -828,3 +828,34 @@ class TestPortalPoints:
         existing = export._reserve(twin, cfg)
         assert existing is not None and existing.decision == "pending_release"
         assert len(rows(engine)) == 1
+
+
+class TestHourlyTask:
+    def test_does_nothing_while_export_is_not_configured(self, monkeypatch, mocker):
+        from research_environment_api.background import tasks
+
+        monkeypatch.delenv("MODEL_EXPORT_BUCKET", raising=False)
+        database = mocker.patch.object(core_app, "database_session")
+        assert tasks.expire_held_exports() is None
+        database.assert_not_called()
+
+    def test_each_step_runs_even_if_one_fails(self, monkeypatch, mocker):
+        from research_environment_api.background import tasks
+
+        monkeypatch.setenv("MODEL_EXPORT_BUCKET", "audit")
+        mocker.patch.object(export_release, "expire_holds", return_value=2)
+        mocker.patch.object(
+            export_release,
+            "sweep_stale_copies",
+            side_effect=exceptions.ExportUnavailableError(),
+        )
+        mocker.patch.object(export_release, "delete_unreleased_copies", return_value=0)
+        assert tasks.expire_held_exports() == (2, None, 0)
+
+    def test_only_the_copy_task_is_acknowledged_late(self):
+        from research_environment_api.background import tasks
+
+        assert tasks.copy_held_export.acks_late is True
+        assert tasks.copy_held_export.reject_on_worker_lost is True
+        assert not tasks.expire_held_exports.acks_late
+        assert not tasks.mark_monitoring_entry_for_stale_workbenches.acks_late

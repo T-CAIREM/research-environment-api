@@ -444,11 +444,17 @@ def expire_held_exports():
     set."""
     from research_environment_api.modules.sharing_management import export_release
 
-    return (
-        export_release.expire_holds(),
-        export_release.sweep_stale_copies(),
-        export_release.delete_unreleased_copies(),
-    )
+    if not os.environ.get("MODEL_EXPORT_BUCKET", "").strip():
+        # Export is not configured here: nothing is read or written.
+        return None
+    results = []
+    for name in ("expire_holds", "sweep_stale_copies", "delete_unreleased_copies"):
+        try:
+            results.append(getattr(export_release, name)())
+        except Exception as error:
+            logging.warning("Held exports %s: %s", name, type(error).__name__)
+            results.append(None)
+    return tuple(results)
 
 
 # Acknowledged when it ends and re-delivered if the worker dies: the copy is
