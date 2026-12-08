@@ -1,17 +1,20 @@
-"""Export format validators: signatures and best-effort content checks.
+"""Export format validators: structure, content and resource bounds.
 
-The pickles below are built by the standard library against stand-in modules
-(registered in sys.modules for the test only), so no third-party package is
-needed and nothing is ever unpickled by the code under test."""
+Pickles are built by the standard library against stand-in modules registered
+in sys.modules for the test only; nothing is ever unpickled by the code under
+test."""
 
 import bz2
 import collections
 import gzip
 import io
 import json
+import os
 import pickle
+import random
 import struct
 import sys
+import time
 import types
 import zipfile
 import zlib
@@ -21,68 +24,84 @@ import pytest
 from research_environment_api.modules.sharing_management import export_validators as v
 from research_environment_api.modules.sharing_management.exceptions import (
     ContentRefusedError,
+    SharingError,
     SignatureMismatchError,
 )
 
-SCAN = 1024 * 1024
+LIMITS = v.Limits(scan_bytes=1024 * 1024)
+CSV = b"patient_id,dob,sex,diagnosis\n" + b"".join(
+    f"{i},19{i % 100:02d}-01-01,F,E11.{i % 10}\n".encode() for i in range(4000)
+)
+rng = random.Random(7)
 
 
-def reader(data: bytes) -> v.ObjectReader:
-    return v.ObjectReader.from_bytes(data)
+def noise(n):
+    return bytes(rng.getrandbits(8) for _ in range(n))
 
 
-def validate(extension: str, data: bytes, scan: int = SCAN):
-    return v.validator_for(extension).validate(reader(data), scan)
+def validate(extension, data, limits=LIMITS):
+    return v.validator_for(extension).validate(v.ObjectReader.from_bytes(data), limits)
+
+
+def refused(extension, data, error=SharingError, limits=LIMITS):
+    with pytest.raises(error) as info:
+        validate(extension, data, limits)
+    return info.value
 
 
 # --------------------------------------------------------------------------
-# Stand-in classes for pickles
+# Stand-in modules
 # --------------------------------------------------------------------------
 
 
 @pytest.fixture
-def fake_modules():
-    created = {}
+def fake():
+    created = []
 
-    def module(name, **classes):
+    def module(name, **members):
         mod = types.ModuleType(name)
-        for class_name, cls in classes.items():
-            cls.__module__ = name
-            cls.__qualname__ = class_name
-            setattr(mod, class_name, cls)
-        created[name] = mod
+        for attr, member in members.items():
+            member.__module__ = name
+            member.__qualname__ = attr
+            setattr(mod, attr, member)
         sys.modules[name] = mod
+        created.append(name)
         return mod
 
-    DataFrame = type("DataFrame", (), {})
-    LogisticRegression = type("LogisticRegression", (), {})
-    for parent in ("pandas", "pandas.core", "sklearn"):
+    for parent in ("pandas", "pandas.core", "sklearn", "torch"):
         module(parent)
-    pandas = module("pandas.core.frame", DataFrame=DataFrame)
-    sklearn = module("sklearn.linear_model", LogisticRegression=LogisticRegression)
+    frame = module("pandas.core.frame", DataFrame=type("DataFrame", (), {}))
+    sk = module(
+        "sklearn.linear_model", LogisticRegression=type("LogisticRegression", (), {})
+    )
+
+    def _rebuild_tensor_v2(*args):
+        return args
+
+    tu = module("torch._utils", _rebuild_tensor_v2=_rebuild_tensor_v2)
+
+    class Tensor:
+        def __reduce__(self):
+            return (tu._rebuild_tensor_v2, ("storage", 0, (2,), (1,)))
+
     yield types.SimpleNamespace(
-        DataFrame=pandas.DataFrame, LogisticRegression=sklearn.LogisticRegression
+        DataFrame=frame.DataFrame, Model=sk.LogisticRegression, Tensor=Tensor
     )
     for name in created:
         sys.modules.pop(name, None)
 
 
-def model_pickle(fake_modules, protocol=4):
-    model = fake_modules.LogisticRegression()
-    model.coef_ = [[0.1, 0.2]]
+def model_pickle(fake, protocol=4, **attrs):
+    model = fake.Model()
+    model.coef_ = [0.1, 0.2]
+    model.__dict__.update(attrs)
     return pickle.dumps(model, protocol=protocol)
 
 
-def frame_pickle(fake_modules, protocol=4):
-    frame = fake_modules.DataFrame()
-    frame.columns = ["a", "b"]
+def frame_pickle(fake, protocol=4):
+    frame = fake.DataFrame()
     frame.values = [[1, 2]] * 100
     return pickle.dumps(frame, protocol=protocol)
-
-
-# --------------------------------------------------------------------------
-# Registry and configuration
-# --------------------------------------------------------------------------
 
 
 def test_registry_covers_the_decided_formats():
@@ -90,29 +109,25 @@ def test_registry_covers_the_decided_formats():
     assert set(decided.split()) == set(v.REGISTRY)
 
 
-def test_empty_file_is_a_signature_mismatch():
-    with pytest.raises(SignatureMismatchError):
-        validate(".pkl", b"")
-
-
 def test_renamed_csv_is_refused_for_every_format():
-    csv = b"id,age,diagnosis\n" + b"1,42,I10\n" * 1000
     for extension in v.REGISTRY:
-        with pytest.raises(SignatureMismatchError):
-            validate(extension, csv)
+        refused(extension, CSV)
+
+
+def test_empty_file():
+    refused(".pkl", b"", SignatureMismatchError)
 
 
 # --------------------------------------------------------------------------
-# Signatures
+# safetensors
 # --------------------------------------------------------------------------
 
 
-def safetensors_bytes(header=None, data=b"\x00" * 16):
-    header = header or {
-        "weight": {"dtype": "F32", "shape": [2, 2], "data_offsets": [0, 16]},
-        "__metadata__": {"format": "pt"},
-    }
-    raw = json.dumps(header).encode()
+def safetensors_bytes(tensors=None, data=None, pad=b""):
+    if tensors is None:
+        data = noise(64)
+        tensors = {"w": {"dtype": "F32", "shape": [4, 4], "data_offsets": [0, 64]}}
+    raw = json.dumps(tensors).encode() + pad
     return struct.pack("<Q", len(raw)) + raw + data
 
 
@@ -120,28 +135,90 @@ class TestSafetensors:
     def test_valid(self):
         assert validate(".safetensors", safetensors_bytes()).format == "safetensors"
 
-    def test_header_length_past_end(self):
-        with pytest.raises(SignatureMismatchError):
-            validate(".safetensors", struct.pack("<Q", 10**9) + b"{}" + b"\x00" * 16)
+    def test_header_padding_is_allowed(self):
+        tensors = {"w": {"dtype": "F32", "shape": [4], "data_offsets": [0, 16]}}
+        assert validate(".safetensors", safetensors_bytes(tensors, noise(16), b"   "))
 
-    def test_offsets_outside_data(self):
-        header = {"w": {"dtype": "F32", "shape": [4], "data_offsets": [0, 64]}}
-        with pytest.raises(SignatureMismatchError):
-            validate(".safetensors", safetensors_bytes(header))
+    @pytest.mark.parametrize(
+        "tensors, data",
+        [
+            ({"w": {"dtype": "F32", "shape": [4], "data_offsets": [0, 16]}}, noise(20)),
+            ({"w": {"dtype": "F32", "shape": [4], "data_offsets": [4, 20]}}, noise(20)),
+            ({"w": {"dtype": "F32", "shape": [5], "data_offsets": [0, 16]}}, noise(16)),
+            ({"w": {"dtype": "X9", "shape": [16], "data_offsets": [0, 16]}}, noise(16)),
+            ({"__metadata__": {"a": "b"}}, b""),
+        ],
+        ids=["trailing", "gap", "shape", "dtype", "no-tensors"],
+    )
+    def test_structure(self, tensors, data):
+        refused(
+            ".safetensors", safetensors_bytes(tensors, data), SignatureMismatchError
+        )
 
-    def test_no_tensors(self):
-        with pytest.raises(SignatureMismatchError):
-            validate(".safetensors", safetensors_bytes({"__metadata__": {}}))
+    def test_text_in_a_tensor(self):
+        tensors = {
+            "t": {"dtype": "U8", "shape": [len(CSV)], "data_offsets": [0, len(CSV)]}
+        }
+        refused(".safetensors", safetensors_bytes(tensors, CSV), ContentRefusedError)
+
+    def test_header_cap(self):
+        big = {"__metadata__": {"x": "y" * (LIMITS.header_max_bytes + 10)}}
+        refused(".safetensors", safetensors_bytes(big, b""), SignatureMismatchError)
 
 
-def test_gguf():
-    good = b"GGUF" + struct.pack("<IQQ", 3, 10, 5) + b"\x00" * 64
-    assert validate(".gguf", good).format == "gguf"
-    with pytest.raises(SignatureMismatchError):
-        validate(".gguf", b"GGUF" + struct.pack("<IQQ", 99, 10, 5) + b"\x00" * 64)
+# --------------------------------------------------------------------------
+# GGUF
+# --------------------------------------------------------------------------
 
 
-def _varint(n):
+def gguf_string(text):
+    raw = text.encode()
+    return struct.pack("<Q", len(raw)) + raw
+
+
+def gguf_bytes(tensor_data=None, ggml_type=0, dims=(16,), tensors=1, trailing=b""):
+    tensor_data = noise(64) if tensor_data is None else tensor_data
+    out = b"GGUF" + struct.pack("<IQQ", 3, tensors, 2)
+    out += gguf_string("general.alignment") + struct.pack("<II", 4, 32)
+    out += gguf_string("tokenizer.tokens") + struct.pack("<IIQ", 9, 8, 2)
+    out += gguf_string("a") + gguf_string("b")
+    for i in range(tensors):
+        out += gguf_string(f"t{i}") + struct.pack("<I", len(dims))
+        out += struct.pack(f"<{len(dims)}Q", *dims) + struct.pack("<IQ", ggml_type, 0)
+    out += b"\x00" * (-len(out) % 32)
+    data = tensor_data + b"\x00" * (-len(tensor_data) % 32)
+    return out + data + trailing
+
+
+class TestGguf:
+    def test_valid(self):
+        assert validate(".gguf", gguf_bytes()).format == "gguf"
+
+    def test_trailing_bytes(self):
+        refused(".gguf", gguf_bytes(trailing=CSV), SignatureMismatchError)
+
+    def test_zero_tensors_with_appended_data(self):
+        data = b"GGUF" + struct.pack("<IQQ", 3, 0, 0) + CSV
+        refused(".gguf", data, SignatureMismatchError)
+
+    def test_unknown_tensor_type(self):
+        refused(".gguf", gguf_bytes(ggml_type=99), SignatureMismatchError)
+
+    def test_text_in_tensor_data(self):
+        data = CSV[: len(CSV) // 32 * 32]
+        refused(
+            ".gguf",
+            gguf_bytes(data, ggml_type=24, dims=(len(data),)),
+            ContentRefusedError,
+        )
+
+
+# --------------------------------------------------------------------------
+# ONNX
+# --------------------------------------------------------------------------
+
+
+def varint(n):
     out = bytearray()
     while True:
         byte = n & 0x7F
@@ -151,57 +228,106 @@ def _varint(n):
             return bytes(out)
 
 
-def onnx_bytes(doc_string=b""):
-    out = b"\x08\x08"  # ir_version = 8
-    out += b"\x12" + _varint(7) + b"pytorch"
-    if doc_string:
-        out += b"\x32" + _varint(len(doc_string)) + doc_string
-    graph = b"\x0a\x04node" * 10
-    out += b"\x3a" + _varint(len(graph)) + graph
-    out += b"\x42\x02\x10\x11"  # opset_import
-    return out
+def field(number, payload):
+    return varint(number << 3 | 2) + varint(len(payload)) + payload
+
+
+def onnx_bytes(graph=None, trailing=b""):
+    if graph is None:
+        graph = field(1, b"\x0a\x01x") * 3 + field(2, b"g") + field(5, noise(256))
+    out = b"\x08\x08" + field(2, b"pytorch") + field(7, graph) + field(8, b"\x10\x11")
+    return out + trailing
 
 
 class TestOnnx:
     def test_valid(self):
         assert validate(".onnx", onnx_bytes()).format == "onnx"
 
-    def test_graph_after_a_large_doc_string(self):
-        assert validate(".onnx", onnx_bytes(b"x" * 200_000)).format == "onnx"
+    def test_graph_holding_text(self):
+        refused(
+            ".onnx",
+            b"\x08\x07" + field(7, CSV) + field(8, b"\x10\x11"),
+            SignatureMismatchError,
+        )
 
-    def test_must_start_with_ir_version(self):
-        with pytest.raises(SignatureMismatchError):
-            validate(".onnx", onnx_bytes()[2:])
+    def test_trailing_bytes(self):
+        refused(".onnx", onnx_bytes(trailing=b"\x00\x00"), SignatureMismatchError)
 
-    def test_random_bytes(self):
-        with pytest.raises(SignatureMismatchError):
-            validate(".onnx", bytes(range(256)) * 10)
+    def test_needs_opset(self):
+        data = b"\x08\x08" + field(7, field(2, b"g"))
+        refused(".onnx", data, SignatureMismatchError)
+
+    def test_text_in_an_initializer(self):
+        graph = field(2, b"g") + field(5, CSV)
+        refused(".onnx", onnx_bytes(graph), ContentRefusedError)
 
 
-def test_tflite():
-    good = struct.pack("<I", 28) + b"TFL3" + b"\x00" * 100
-    assert validate(".tflite", good).format == "tflite"
-    with pytest.raises(SignatureMismatchError):
-        validate(".tflite", struct.pack("<I", 28) + b"TFL2" + b"\x00" * 100)
+# --------------------------------------------------------------------------
+# TFLite
+# --------------------------------------------------------------------------
+
+
+def tflite_bytes(buffer_data=None, version=3):
+    buffer_data = noise(4096) if buffer_data is None else buffer_data
+    out = bytearray(100)
+    struct.pack_into("<I", out, 0, 24)  # root table
+    out[4:8] = b"TFL3"
+    struct.pack_into("<HHHHHHH", out, 8, 14, 16, 4, 0, 8, 0, 12)  # model vtable
+    struct.pack_into("<iIII", out, 24, 16, version, 8, 28)  # root table
+    struct.pack_into("<II", out, 40, 1, 12)  # subgraphs vector -> 56
+    struct.pack_into("<II", out, 64, 1, 12)  # buffers vector -> 80
+    struct.pack_into("<HHH", out, 72, 6, 8, 4)  # buffer vtable
+    struct.pack_into("<iI", out, 80, 8, 12)  # buffer table, data -> 96
+    struct.pack_into("<I", out, 96, len(buffer_data))
+    return bytes(out) + buffer_data
+
+
+class TestTflite:
+    def test_valid(self):
+        assert validate(".tflite", tflite_bytes()).format == "tflite"
+
+    def test_version(self):
+        refused(".tflite", tflite_bytes(version=2), SignatureMismatchError)
+
+    def test_header_then_text(self):
+        refused(".tflite", struct.pack("<I", 8) + b"TFL3" + CSV)
+
+    def test_text_in_a_buffer(self):
+        refused(".tflite", tflite_bytes(CSV), ContentRefusedError)
+
+
+# --------------------------------------------------------------------------
+# HDF5 and Keras
+# --------------------------------------------------------------------------
+
+
+def h5_bytes(body=b"keras_version\x00model_config\x00", size_delta=0):
+    superblock = (
+        v.HDF5_MAGIC + bytes([0, 0, 0, 0, 0, 8, 8, 0]) + struct.pack("<HHI", 4, 16, 0)
+    )
+    total = len(superblock) + 32 + len(body) + 1024
+    superblock += struct.pack("<QQQQ", 0, 2**64 - 1, total + size_delta, 2**64 - 1)
+    return superblock + body + noise(1024)
 
 
 class TestHdf5:
     def test_keras_h5(self):
-        data = v.HDF5_MAGIC + b"\x00" * 100 + b"keras_version" + b"\x00" * 100
-        result = validate(".h5", data)
-        assert (result.format, result.content_check) == ("hdf5", v.ContentCheck.PASSED)
+        assert validate(".h5", h5_bytes()).format == "hdf5"
 
-    def test_signature_after_user_block(self):
-        data = b"\x00" * 512 + v.HDF5_MAGIC + b"\x00" * 100
-        assert validate(".h5", data).content_check == v.ContentCheck.INCONCLUSIVE
+    def test_signature_only_at_offset_zero(self):
+        refused(".h5", CSV[:512] + h5_bytes(), SignatureMismatchError)
 
-    def test_pandas_store_is_refused(self):
-        data = v.HDF5_MAGIC + b"\x00" * 100 + b"pandas_type" + b"frame_table"
-        with pytest.raises(ContentRefusedError):
-            validate(".h5", data)
+    def test_length_must_match_superblock(self):
+        refused(".h5", h5_bytes() + CSV, SignatureMismatchError)
+
+    def test_pandas_store(self):
+        refused(".h5", h5_bytes(b"pandas_type\x00layer_names"), ContentRefusedError)
+
+    def test_without_keras_markers(self):
+        refused(".h5", h5_bytes(b"\x00" * 64), ContentRefusedError)
 
 
-def zip_bytes(entries: dict, compression=zipfile.ZIP_STORED):
+def zip_bytes(entries, compression=zipfile.ZIP_STORED):
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=compression) as archive:
         for name, payload in entries.items():
@@ -209,152 +335,184 @@ def zip_bytes(entries: dict, compression=zipfile.ZIP_STORED):
     return buf.getvalue()
 
 
-class TestKeras:
-    def test_valid(self):
-        data = zip_bytes(
-            {"metadata.json": "{}", "config.json": "{}", "model.weights.h5": "x"},
-            zipfile.ZIP_DEFLATED,
-        )
-        assert validate(".keras", data).format == "keras"
+def keras_entries(**extra):
+    return {
+        "metadata.json": json.dumps({"keras_version": "3.5.0"}),
+        "config.json": json.dumps({"class_name": "Sequential", "config": {}}),
+        "model.weights.h5": h5_bytes(),
+        **extra,
+    }
 
-    def test_zip_without_keras_content(self):
-        with pytest.raises(SignatureMismatchError):
-            validate(".keras", zip_bytes({"data.csv": "a,b\n1,2\n"}))
+
+class TestKeras:
+    @pytest.mark.parametrize("compression", [zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED])
+    def test_valid(self, compression):
+        assert (
+            validate(".keras", zip_bytes(keras_entries(), compression)).format
+            == "keras"
+        )
+
+    def test_extra_member(self):
+        data = zip_bytes(keras_entries(**{"data.csv": CSV}))
+        refused(".keras", data, SignatureMismatchError)
+
+    def test_bytes_before_or_after(self):
+        data = zip_bytes(keras_entries())
+        refused(".keras", b"x" * 100 + data, SignatureMismatchError)
+        refused(".keras", data + b"x" * 100, SignatureMismatchError)
+
+    def test_weights_must_be_hdf5(self):
+        refused(".keras", zip_bytes(keras_entries(**{"model.weights.h5": CSV})))
+
+    def test_config_must_be_keras(self):
+        entries = keras_entries(**{"config.json": "[]"})
+        refused(".keras", zip_bytes(entries), SignatureMismatchError)
+
+
+# --------------------------------------------------------------------------
+# PyTorch
+# --------------------------------------------------------------------------
+
+
+def torch_zip(fake, data_pkl=None, extra=None, compression=zipfile.ZIP_STORED):
+    if data_pkl is None:
+        data_pkl = pickle.dumps(collections.OrderedDict(w=fake.Tensor()), protocol=2)
+    entries = {
+        "archive/data.pkl": data_pkl,
+        "archive/version": "3\n",
+        "archive/byteorder": "little",
+        "archive/data/0": noise(2048),
+        **(extra or {}),
+    }
+    return zip_bytes(entries, compression)
 
 
 class TestPytorch:
-    def test_state_dict_archive(self):
-        payload = pickle.dumps(collections.OrderedDict(weight=[1.0, 2.0]), protocol=2)
-        data = zip_bytes({"archive/data.pkl": payload, "archive/version": "3\n"})
-        result = validate(".pt", data)
-        assert (result.format, result.content_check) == (
-            "pytorch",
-            v.ContentCheck.PASSED,
+    def test_state_dict_archive(self, fake):
+        assert validate(".pt", torch_zip(fake)).format == "pytorch"
+
+    def test_deflated_archive(self, fake):
+        assert validate(".pth", torch_zip(fake, compression=zipfile.ZIP_DEFLATED))
+
+    def test_extra_member(self, fake):
+        refused(
+            ".pt",
+            torch_zip(fake, extra={"archive/data.csv": CSV}),
+            SignatureMismatchError,
         )
 
-    def test_archive_holding_a_data_frame_is_refused(self, fake_modules):
-        data = zip_bytes(
-            {"archive/data.pkl": frame_pickle(fake_modules), "archive/version": "3\n"}
-        )
-        with pytest.raises(ContentRefusedError):
-            validate(".pth", data)
+    def test_plain_rows_in_data_pkl(self, fake):
+        data = torch_zip(fake, pickle.dumps([["1", "1990-01-01"]] * 10, protocol=2))
+        refused(".pt", data, ContentRefusedError)
 
-    def test_torchscript_archive(self):
-        data = zip_bytes(
-            {
-                "m/constants.pkl": pickle.dumps(()),
-                "m/code/__torch__.py": "x",
-                "m/version": "3",
-            }
-        )
-        assert validate(".pt", data).content_check == v.ContentCheck.INCONCLUSIVE
+    def test_one_incidental_class_is_not_a_model(self, fake):
+        import fractions
 
-    def test_legacy_format(self, fake_modules):
+        payload = pickle.dumps(
+            {"x": fractions.Fraction(1, 2), "rows": ["a"] * 5}, protocol=2
+        )
+        refused(".pt", torch_zip(fake, payload), ContentRefusedError)
+
+    def test_text_in_a_storage(self, fake):
+        refused(
+            ".pt", torch_zip(fake, extra={"archive/data/1": CSV}), ContentRefusedError
+        )
+
+    def test_legacy_format(self, fake):
         data = (
             v.TORCH_LEGACY_MAGIC
             + b"."
             + pickle.dumps(1001, protocol=2)
             + pickle.dumps({"little_endian": True}, protocol=2)
-            + model_pickle(fake_modules, protocol=2)
+            + pickle.dumps(collections.OrderedDict(w=fake.Tensor()), protocol=2)
+            + pickle.dumps(["0"], protocol=2)
+            + noise(256)
         )
-        assert validate(".pt", data).content_check == v.ContentCheck.PASSED
+        assert validate(".pt", data).format == "pytorch"
 
-    def test_zip_without_data_pickle(self):
-        with pytest.raises(SignatureMismatchError):
-            validate(".pt", zip_bytes({"readme.txt": "hello"}))
-
-    def test_zip64_archive(self):
-        buf = io.BytesIO()
-        with zipfile.ZipFile(buf, "w") as archive:
-            with archive.open("archive/data.pkl", "w", force_zip64=True) as entry:
-                entry.write(pickle.dumps(collections.OrderedDict(w=[1.0]), protocol=2))
-        assert validate(".pt", buf.getvalue()).format == "pytorch"
+    def test_legacy_magic_then_text(self):
+        refused(".pt", v.TORCH_LEGACY_MAGIC + CSV)
 
 
 # --------------------------------------------------------------------------
-# Pickle, joblib: content checks
+# Pickle and joblib
 # --------------------------------------------------------------------------
 
 
 class TestPickle:
     @pytest.mark.parametrize("protocol", [2, 3, 4, 5])
-    def test_model_passes(self, fake_modules, protocol):
-        result = validate(".pkl", model_pickle(fake_modules, protocol))
-        assert result.content_check == v.ContentCheck.PASSED
+    def test_model_passes(self, fake, protocol):
+        assert validate(".pkl", model_pickle(fake, protocol)).format == "pickle"
 
     @pytest.mark.parametrize("protocol", [2, 4, 5])
-    def test_data_frame_is_refused(self, fake_modules, protocol):
-        with pytest.raises(ContentRefusedError) as error:
-            validate(".pkl", frame_pickle(fake_modules, protocol))
-        assert "pandas.core.frame.DataFrame" in error.value.extra["detail"]
+    def test_data_frame(self, fake, protocol):
+        error = refused(".pkl", frame_pickle(fake, protocol), ContentRefusedError)
+        assert "pandas.core.frame.DataFrame" in error.extra["detail"]
 
-    def test_plain_python_data_is_refused(self):
-        rows = [{"id": i, "age": 40 + i} for i in range(100)]
-        with pytest.raises(ContentRefusedError):
-            validate(".pkl", pickle.dumps(rows, protocol=4))
+    def test_plain_rows_of_any_size(self):
+        rows = [f"{i},1990-01-01,F" for i in range(200_000)]
+        refused(".pkl", pickle.dumps(rows, protocol=4), ContentRefusedError)
 
-    def test_container_of_only_data_tables_is_refused(self, fake_modules):
-        data = pickle.dumps(
-            {"train": fake_modules.DataFrame(), "test": fake_modules.DataFrame()},
-            protocol=4,
+    def test_one_incidental_class_is_not_a_model(self):
+        import fractions
+
+        payload = pickle.dumps(
+            {"rows": ["a,b"] * 100, "f": fractions.Fraction(1, 3)}, protocol=4
         )
-        with pytest.raises(ContentRefusedError):
-            validate(".pkl", data)
+        refused(".pkl", payload, ContentRefusedError)
 
-    def test_container_with_a_model_passes(self, fake_modules):
-        data = pickle.dumps(
-            {
-                "model": fake_modules.LogisticRegression(),
-                "sample": fake_modules.DataFrame(),
-            },
-            protocol=4,
-        )
-        assert validate(".pkl", data).content_check == v.ContentCheck.PASSED
+    def test_model_wrapping_text(self, fake):
+        refused(".pkl", model_pickle(fake, notes=CSV.decode()), ContentRefusedError)
 
-    def test_text_protocol_pickle_is_a_mismatch(self):
-        with pytest.raises(SignatureMismatchError):
-            validate(".pkl", pickle.dumps([1, 2, 3], protocol=0))
+    def test_trailing_bytes(self, fake):
+        refused(".pkl", model_pickle(fake) + b"extra", SignatureMismatchError)
 
-    def test_truncated_scan_is_judged_on_what_was_seen(self, fake_modules):
-        model = fake_modules.LogisticRegression()
-        model.blob = b"x" * 100_000
-        data = pickle.dumps(model, protocol=4)
-        assert validate(".pkl", data, scan=4096).content_check == v.ContentCheck.PASSED
+    def test_text_protocol(self):
+        refused(".pkl", pickle.dumps([1, 2, 3], protocol=0), SignatureMismatchError)
 
-    def test_no_code_runs(self, fake_modules):
-        """A pickle whose loading would call os.system is only parsed."""
+    def test_nothing_runs(self):
         payload = (
             b"\x80\x04\x95\x1f\x00\x00\x00\x00\x00\x00\x00\x8c\x02os\x94\x8c\x06system"
             b"\x94\x93\x94\x8c\x04true\x94\x85\x94R\x94."
         )
-        result = validate(".pkl", payload)
-        assert result.content_check == v.ContentCheck.PASSED  # judged, never run
+        refused(".pkl", payload, ContentRefusedError)  # judged, never run
+
+
+def joblib_with_array(raw):
+    return (
+        b"\x80\x04\x8c\x14sklearn.linear_model\x94\x8c\x12LogisticRegression\x94\x93\x94)"
+        b"\x81\x94}\x94\x8c\x05coef_\x94\x8c\x13joblib.numpy_pickle\x94"
+        b"\x8c\x11NumpyArrayWrapper\x94\x93\x94)\x81\x94}\x94b" + raw
+    )
 
 
 class TestJoblib:
-    def test_raw_pickle(self, fake_modules):
-        assert validate(".joblib", model_pickle(fake_modules)).format == "joblib"
+    def test_raw_pickle(self, fake):
+        assert validate(".joblib", model_pickle(fake)).format == "joblib"
 
-    @pytest.mark.parametrize(
-        "compress",
-        [zlib.compress, gzip.compress, bz2.compress],
-        ids=["zlib", "gzip", "bz2"],
-    )
-    def test_compressed_model_passes(self, fake_modules, compress):
-        result = validate(".joblib", compress(model_pickle(fake_modules)))
-        assert result.content_check == v.ContentCheck.PASSED
+    @pytest.mark.parametrize("compress", [zlib.compress, gzip.compress, bz2.compress])
+    def test_compressed(self, fake, compress):
+        assert validate(".joblib", compress(model_pickle(fake)))
 
-    def test_compressed_data_frame_is_refused(self, fake_modules):
-        with pytest.raises(ContentRefusedError):
-            validate(".joblib", zlib.compress(frame_pickle(fake_modules)))
+    def test_array_after_the_model_class(self):
+        assert validate(".joblib", joblib_with_array(noise(4096)))
 
-    def test_lz4_is_inconclusive(self):
-        result = validate(".joblib", b"\x04\x22\x4d\x18" + b"\x00" * 100)
-        assert result.content_check == v.ContentCheck.INCONCLUSIVE
+    def test_compressed_data_frame(self, fake):
+        refused(".joblib", zlib.compress(frame_pickle(fake)), ContentRefusedError)
 
-    def test_compressed_non_pickle_is_a_mismatch(self):
-        with pytest.raises(SignatureMismatchError):
-            validate(".joblib", gzip.compress(b"id,age\n1,2\n"))
+    def test_compressed_plain_rows(self):
+        rows = [f"{i},1990-01-01,F" for i in range(200_000)]
+        refused(
+            ".joblib",
+            zlib.compress(pickle.dumps(rows, protocol=4)),
+            ContentRefusedError,
+        )
+
+    def test_lz4(self):
+        refused(".joblib", b"\x04\x22\x4d\x18" + b"\x00" * 100, ContentRefusedError)
+
+    def test_compressed_text(self):
+        refused(".joblib", gzip.compress(b"id,age\n1,2\n"), SignatureMismatchError)
 
 
 # --------------------------------------------------------------------------
@@ -368,143 +526,208 @@ def i32(n):
     return struct.pack(">i", n)
 
 
-def charsxp(text):
+def chars(text):
     raw = text.encode()
     return i32(0x00040009) + i32(len(raw)) + raw
 
 
-def strsxp(values):
-    return i32(16) + i32(len(values)) + b"".join(charsxp(s) for s in values)
+def strs(values):
+    return i32(16) + i32(len(values)) + b"".join(chars(s) for s in values)
 
 
-def realsxp(values):
+def reals(values):
     return i32(14) + i32(len(values)) + b"".join(struct.pack(">d", x) for x in values)
 
 
-def intsxp(values):
+def ints(values):
     return i32(13) + i32(len(values)) + b"".join(i32(x) for x in values)
 
 
-def attributes(pairs):
-    out = b""
-    for tag, value in pairs:
-        out += i32(2 | TAG) + i32(1) + charsxp(tag) + value
-    return out + i32(254)
+def attrs(pairs):
+    return b"".join(
+        i32(2 | TAG) + i32(1) + chars(t) + value for t, value in pairs
+    ) + i32(254)
 
 
-def rds(root: bytes, compress=gzip.compress):
+def rds(root, compress=gzip.compress, trailing=b""):
     header = b"X\n" + i32(3) + i32(0x040300) + i32(0x030500) + i32(5) + b"UTF-8"
-    return compress(header + root)
+    return compress(header + root + trailing)
 
 
-def data_frame(rows=3):
-    columns = realsxp([1.0] * rows) + intsxp([1] * rows)
-    attrs = attributes(
+def data_frame(rows=3, first=None):
+    first = ints(list(range(rows))) if first is None else first
+    body = first + reals([0.5] * rows)
+    names = attrs(
         [
-            ("names", strsxp(["x", "y"])),
-            ("class", strsxp(["data.frame"])),
-            ("row.names", intsxp([-(2**31), -rows])),
+            ("names", strs(["id", "x"])),
+            ("class", strs(["data.frame"])),
+            ("row.names", ints([-(2**31), -rows])),
         ]
     )
-    return i32(19 | OBJ | ATTR) + i32(2) + columns + attrs
+    return i32(19 | OBJ | ATTR) + i32(2) + body + names
 
 
 def lm_like():
-    elements = realsxp([0.5, 1.5]) + realsxp([0.1] * 10) + intsxp([2])
-    attrs = attributes(
+    body = reals([0.5, 1.5]) + reals([0.1] * 10) + ints([2])
+    names = attrs(
         [
-            ("names", strsxp(["coefficients", "residuals", "rank"])),
-            ("class", strsxp(["lm"])),
+            ("names", strs(["coefficients", "residuals", "rank"])),
+            ("class", strs(["lm"])),
         ]
     )
-    return i32(19 | OBJ | ATTR) + i32(3) + elements + attrs
+    return i32(19 | OBJ | ATTR) + i32(3) + body + names
 
 
 class TestRds:
-    def test_model_passes(self):
-        result = validate(".rds", rds(lm_like()))
-        assert (result.format, result.content_check) == ("rds", v.ContentCheck.PASSED)
+    @pytest.mark.parametrize("compress", [gzip.compress, bz2.compress, lambda b: b])
+    def test_model(self, compress):
+        assert validate(".rds", rds(lm_like(), compress)).format == "rds"
 
     @pytest.mark.parametrize("compress", [gzip.compress, bz2.compress, lambda b: b])
-    def test_data_frame_is_refused(self, compress):
-        with pytest.raises(ContentRefusedError):
-            validate(".rds", rds(data_frame(), compress))
+    def test_data_frame(self, compress):
+        refused(".rds", rds(data_frame(), compress), ContentRefusedError)
 
-    def test_large_data_frame_refused_from_its_shape(self):
-        # The scan window (16 KiB compressed, at most 128 KiB decompressed)
-        # ends inside the second column, before the class attribute.
-        data = rds(data_frame(rows=12_000))
-        with pytest.raises(ContentRefusedError) as error:
-            validate(".rds", data, scan=16 * 1024)
-        assert "equal-length" in error.value.extra["detail"]
+    def test_large_data_frame(self):
+        refused(".rds", rds(data_frame(rows=50_000)), ContentRefusedError)
 
-    def test_very_long_first_column_is_refused(self):
-        data = rds(data_frame(rows=1_200_000))
-        with pytest.raises(ContentRefusedError) as error:
-            validate(".rds", data, scan=16 * 1024)
-        assert "1200000 values" in error.value.extra["detail"]
-
-    def test_long_first_column_below_the_threshold_is_inconclusive(self):
-        data = rds(data_frame(rows=50_000))
-        result = validate(".rds", data, scan=16 * 1024)
-        assert result.content_check == v.ContentCheck.INCONCLUSIVE
-
-    def test_matrix_is_refused(self):
-        root = (
-            i32(14 | ATTR)
-            + i32(4)
-            + b"\x00" * 32
-            + attributes([("dim", intsxp([2, 2]))])
+    def test_compact_sequence_column(self):
+        n = 1000
+        info = (
+            i32(2)
+            + i32(1)
+            + chars("compact_intseq")
+            + i32(2)
+            + i32(1)
+            + chars("base")
+            + i32(2)
+            + ints([13])
+            + i32(254)
         )
-        with pytest.raises(ContentRefusedError):
-            validate(".rds", rds(root))
+        column = i32(238) + info + reals([float(n), 1.0, 1.0]) + i32(254)
+        refused(".rds", rds(data_frame(n, column)), ContentRefusedError)
+
+    def test_unclassed_list_of_equal_vectors(self):
+        root = i32(19) + i32(3) + strs(["a"] * 50) + strs(["b"] * 50) + strs(["c"] * 50)
+        refused(".rds", rds(root), ContentRefusedError)
+
+    def test_unclassed_plain_list(self):
+        root = i32(19) + i32(2) + strs(["a"] * 5) + ints([1, 2])
+        refused(".rds", rds(root), ContentRefusedError)
+
+    def test_unclassed_list_holding_a_model(self):
+        assert validate(".rds", rds(i32(19) + i32(2) + lm_like() + ints([1])))
+
+    def test_matrix(self):
+        root = i32(14 | ATTR) + i32(4) + b"\x00" * 32 + attrs([("dim", ints([2, 2]))])
+        refused(".rds", rds(root), ContentRefusedError)
+
+    def test_trailing_bytes(self):
+        refused(".rds", rds(lm_like(), trailing=b"\x00" * 8), ContentRefusedError)
+        refused(
+            ".rds",
+            rds(lm_like(), lambda b: b, trailing=b"\x00" * 8),
+            ContentRefusedError,
+        )
 
     def test_class_symbol_written_as_reference(self):
-        """Factor columns define the "class" symbol first; the data frame's own
-        attributes then refer to it by reference."""
         factor = (
             i32(13 | OBJ | ATTR)
             + i32(3)
             + i32(1) * 3
-            + attributes([("levels", strsxp(["a"])), ("class", strsxp(["factor"]))])
+            + attrs([("levels", strs(["a"])), ("class", strs(["factor"]))])
         )
-        # Reference table so far: 1 = levels, 2 = class
-        attrs = (
+        names = (
             i32(2 | TAG)
             + i32(1)
-            + charsxp("names")
-            + strsxp(["f", "g"])
+            + chars("names")
+            + strs(["f", "g"])
             + i32(2 | TAG)
             + i32((2 << 8) | 255)
-            + strsxp(["data.frame"])
+            + strs(["data.frame"])
             + i32(254)
         )
-        root = i32(19 | OBJ | ATTR) + i32(2) + factor + realsxp([1.0, 2.0]) + attrs
-        with pytest.raises(ContentRefusedError):
-            validate(".rds", rds(root))
+        root = i32(19 | OBJ | ATTR) + i32(2) + factor + reals([1.0, 2.0]) + names
+        refused(".rds", rds(root), ContentRefusedError)
 
-    def test_not_r_data(self):
-        with pytest.raises(SignatureMismatchError):
-            validate(".rds", gzip.compress(b"id,age\n1,2\n"))
+    def test_ascii_format(self):
+        refused(".rds", gzip.compress(b"A\n3\n263168\n197888\n"), ContentRefusedError)
 
-    def test_ascii_format_is_inconclusive(self):
-        assert (
-            validate(".rds", gzip.compress(b"A\n3\n263168\n197888\n")).content_check
-            == v.ContentCheck.INCONCLUSIVE
+    def test_not_r(self):
+        refused(".rds", gzip.compress(b"id,age\n1,2\n"), SignatureMismatchError)
+
+
+# --------------------------------------------------------------------------
+# Bounds
+# --------------------------------------------------------------------------
+
+
+def bounded(extension, data, limits=v.Limits()):
+    start = time.monotonic()
+    with pytest.raises(SharingError):
+        validate(extension, data, limits)
+    return time.monotonic() - start
+
+
+class TestBounds:
+    def test_memo_flood(self):
+        assert bounded(".pkl", b"\x80\x04" + b"\x94" * (3 * 1024 * 1024)) < 10
+
+    def test_compressed_memo_flood(self):
+        data = zlib.compress(b"\x80\x04" + b"\x94" * (64 * 1024 * 1024), 9)
+        assert bounded(".joblib", data) < 10
+
+    def test_rds_item_flood(self):
+        n = 2_000_000
+        body = b"X\n" + struct.pack(">iiii", 3, 0x040300, 0x030500, 5) + b"UTF-8"
+        body += struct.pack(">ii", 19, n) + struct.pack(">i", 254) * n
+        assert bounded(".rds", gzip.compress(body, 9)) < 15
+
+    def test_safetensors_header_cap(self):
+        hdr = b"[" + b"[]," * (3 * 1024 * 1024) + b"[]]"
+        assert bounded(".safetensors", struct.pack("<Q", len(hdr)) + hdr + b"\x00") < 2
+
+    def test_read_budget(self):
+        data = safetensors_bytes(
+            {"w": {"dtype": "U8", "shape": [len(CSV)], "data_offsets": [0, len(CSV)]}},
+            CSV,
         )
+        with pytest.raises(ContentRefusedError) as info:
+            validate(".safetensors", data, v.Limits(read_budget_bytes=100))
+        assert "read budget" in info.value.extra["detail"]
 
 
-def test_reader_reads_ranges_lazily():
-    calls = []
-    data = bytes(range(256)) * 1024  # 256 KiB
+def test_ranged_reads_on_a_large_sparse_object():
+    """A 5 GiB safetensors object: only the header and the sampled windows are
+    read, never the whole object."""
+    size = 5 * 1024**3
+    header = json.dumps(
+        {"w": {"dtype": "F32", "shape": [0], "data_offsets": [0, 0]}}
+    ).encode()
+    n = (size - 8 - len(header) - 64) // 4
+    header = json.dumps(
+        {"w": {"dtype": "F32", "shape": [n], "data_offsets": [0, n * 4]}}
+    ).encode()
+    header += b" " * (size - 8 - n * 4 - len(header))
+    prefix = struct.pack("<Q", len(header)) + header
+    assert len(prefix) + n * 4 == size
+    reads = []
 
     def read_range(start, end):
-        calls.append((start, end))
-        return data[start : end + 1]
+        reads.append((start, end))
+        out = bytearray()
+        if start < len(prefix):
+            out += prefix[start : end + 1]
+        rest = end + 1 - start - len(out)
+        if rest > 0:
+            out += bytes(
+                ((start + len(out) + i) * 2654435761) & 0xFF for i in range(rest)
+            )
+        return bytes(out)
 
-    r = v.ObjectReader(len(data), read_range)
-    assert r.read(10, 5) == data[10:15]
-    assert r.read(20, 5) == data[20:25]
-    assert len(calls) == 1  # both served from the cached head
-    assert r.read(200_000, 4) == data[200_000:200_004]
-    assert calls[-1] == (200_000, 200_003)
+    reader = v.ObjectReader(size, read_range)
+    assert (
+        v.validator_for(".safetensors").validate(reader, v.Limits()).format
+        == "safetensors"
+    )
+    assert reader.bytes_read < 2 * 1024 * 1024
+    assert all(0 <= s <= e < size for s, e in reads)

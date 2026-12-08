@@ -18,6 +18,12 @@ DEFAULT_USER_LIMIT_BYTES = 20 * 1024**3
 DEFAULT_USER_LIMIT_COUNT = 50
 DEFAULT_USER_LIMIT_WINDOW_SECONDS = 86400
 DEFAULT_CONTENT_SCAN_BYTES = 8 * 1024**2
+DEFAULT_USER_REFUSAL_LIMIT = 20
+DEFAULT_BUCKET_LIMIT_BYTES = 0
+DEFAULT_HEADER_MAX_BYTES = 4 * 1024**2
+DEFAULT_READ_BUDGET_BYTES = 256 * 1024**2
+DEFAULT_VALIDATOR_MEMORY_BYTES = 1024**3
+DEFAULT_VALIDATOR_TIMEOUT_SECONDS = 60
 
 
 def _int(name: str, default: int) -> int:
@@ -48,6 +54,14 @@ class ExportConfig:
     user_limit_window_seconds: int
     content_scan_bytes: int
     caller_check_enforced: bool = False
+    user_refusal_limit: int = DEFAULT_USER_REFUSAL_LIMIT
+    bucket_limit_bytes: int = DEFAULT_BUCKET_LIMIT_BYTES
+    header_max_bytes: int = DEFAULT_HEADER_MAX_BYTES
+    read_budget_bytes: int = DEFAULT_READ_BUDGET_BYTES
+    validator_memory_bytes: int = DEFAULT_VALIDATOR_MEMORY_BYTES
+    validator_timeout_seconds: int = DEFAULT_VALIDATOR_TIMEOUT_SECONDS
+    validator_isolation: bool = True
+    model_modules: tuple = ()
 
     @property
     def enabled(self) -> bool:
@@ -102,4 +116,50 @@ def load() -> ExportConfig:
             "MODEL_EXPORT_CONTENT_SCAN_BYTES", DEFAULT_CONTENT_SCAN_BYTES
         ),
         caller_check_enforced=caller_check_enforced(),
+        user_refusal_limit=_int(
+            "MODEL_EXPORT_USER_REFUSAL_LIMIT", DEFAULT_USER_REFUSAL_LIMIT
+        ),
+        bucket_limit_bytes=_int(
+            "MODEL_EXPORT_BUCKET_LIMIT_BYTES", DEFAULT_BUCKET_LIMIT_BYTES
+        ),
+        header_max_bytes=_int(
+            "MODEL_EXPORT_SAFETENSORS_HEADER_MAX_BYTES", DEFAULT_HEADER_MAX_BYTES
+        ),
+        read_budget_bytes=_int(
+            "MODEL_EXPORT_READ_BUDGET_BYTES", DEFAULT_READ_BUDGET_BYTES
+        ),
+        validator_memory_bytes=_int(
+            "MODEL_EXPORT_VALIDATOR_MEMORY_BYTES", DEFAULT_VALIDATOR_MEMORY_BYTES
+        ),
+        validator_timeout_seconds=_int(
+            "MODEL_EXPORT_VALIDATOR_TIMEOUT_SECONDS", DEFAULT_VALIDATOR_TIMEOUT_SECONDS
+        ),
+        validator_isolation=(
+            environ.get("MODEL_EXPORT_VALIDATOR_ISOLATION", "process").strip().lower()
+            != "inline"
+        ),
+        model_modules=_modules(),
+    )
+
+
+def _modules() -> tuple:
+    from research_environment_api.modules.sharing_management.export_validators import (
+        DEFAULT_MODEL_MODULES,
+    )
+
+    raw = environ.get("MODEL_EXPORT_PICKLE_MODEL_MODULES", "")
+    modules = tuple(m.strip() for m in raw.split(",") if m.strip())
+    return modules or DEFAULT_MODEL_MODULES
+
+
+def validator_limits(cfg: "ExportConfig"):
+    from research_environment_api.modules.sharing_management.export_validators import (
+        Limits,
+    )
+
+    return Limits(
+        scan_bytes=cfg.content_scan_bytes,
+        header_max_bytes=cfg.header_max_bytes,
+        read_budget_bytes=cfg.read_budget_bytes,
+        model_modules=cfg.model_modules,
     )
