@@ -10,8 +10,14 @@ sharing folder, labelled ``type=data-sharing``, with a shared-workspace
 creation record. Workspace creation grants the owner no project-level role
 that exists for every workspace, so the creation record is the second source.
 
-WORKSPACE_OWNER_RECORD_MODE: ``enforce`` (default) requires the record;
-``log`` logs a missing record and decides on the label.
+WORKSPACE_OWNER_RECORD_MODE:
+- ``log`` (default): the label decides; a creation record that is missing,
+  names a different user, or cannot be read is logged as one JSON line with
+  event ``workspace_owner_record_mismatch`` (fields: event, project_id, kind,
+  outcome = missing | different | lookup_failed, mode). No email is logged.
+- ``enforce``: the record must name the user; otherwise the request is
+  refused (a failed lookup refuses with ownership_check_unavailable).
+- Any other value is treated as ``enforce``.
 
 Every route that acts on a project for a user calls one of the ``require_*``
 functions first. The project is read from Resource Manager on each call; a
@@ -24,6 +30,7 @@ Refusals carry a stable code:
 - 503 ``ownership_check_unavailable``: the lookup failed; retry later.
 """
 
+import json
 from os import environ
 from typing import Optional
 
@@ -99,8 +106,17 @@ def _get_project(project_id: str):
         raise OwnershipCheckUnavailableError
 
 
-def _creation_recorded(project_id: str, user_email: str, build_type) -> bool:
-    """True if the API recorded ``user_email`` creating this project."""
+RECORD_EVENT = "workspace_owner_record_mismatch"
+MATCH, MISSING, DIFFERENT, LOOKUP_FAILED = (
+    "match",
+    "missing",
+    "different",
+    "lookup_failed",
+)
+
+
+def _creation_record_state(project_id: str, user_email: str, build_type) -> str:
+    """Whether the API's creation record for the project names the user."""
     from research_environment_api.modules.monitoring_management.models import (
         WorkbenchActivity,
     )
@@ -116,16 +132,20 @@ def _creation_recorded(project_id: str, user_email: str, build_type) -> bool:
             ]
     except Exception as error:
         logger.warning("Workspace record lookup failed: %s", type(error).__name__)
-        raise OwnershipCheckUnavailableError
-    return any((invoker or "").lower() == user_email.lower() for invoker in invokers)
+        return LOOKUP_FAILED
+    if not invokers:
+        return MISSING
+    if any((invoker or "").lower() == user_email.lower() for invoker in invokers):
+        return MATCH
+    return DIFFERENT
 
 
 def _record_mode() -> str:
-    mode = (environ.get("WORKSPACE_OWNER_RECORD_MODE") or "enforce").strip().lower()
+    mode = (environ.get("WORKSPACE_OWNER_RECORD_MODE") or "log").strip().lower()
     return "log" if mode == "log" else "enforce"
 
 
-def _require(project_id: str, user_email: str, folder_id, build_type, label=None):
+def _require(project_id: str, user_email: str, folder_id, build_type, kind, label=None):
     project = _get_project(project_id)
     if (
         project is None
@@ -138,12 +158,25 @@ def _require(project_id: str, user_email: str, folder_id, build_type, label=None
         raise WorkspaceNotFoundError
     if not user_email or labels.get(OWNER_LABEL) != username_of(user_email):
         raise NotWorkspaceOwnerError
-    if not _creation_recorded(project_id, user_email, build_type):
-        if _record_mode() == "enforce":
-            raise NotWorkspaceOwnerError
-        logger.warning(
-            "Workspace %s: no creation record for the labelled owner", project_id
+    state = _creation_record_state(project_id, user_email, build_type)
+    if state == MATCH:
+        return project
+    mode = _record_mode()
+    logger.warning(
+        json.dumps(
+            {
+                "event": RECORD_EVENT,
+                "project_id": project_id,
+                "kind": kind,
+                "outcome": state,
+                "mode": mode,
+            }
         )
+    )
+    if mode == "enforce":
+        if state == LOOKUP_FAILED:
+            raise OwnershipCheckUnavailableError
+        raise NotWorkspaceOwnerError
     return project
 
 
@@ -156,6 +189,7 @@ def require_workspace_owner(project_id: str, user_email: str):
         user_email,
         app.config.workbenches_parent_project_id,
         BuildType.WORKSPACE_CREATION,
+        "workspace",
     )
 
 
@@ -177,6 +211,7 @@ def require_shared_workspace_owner(project_id: str, user_email: str):
         user_email,
         app.config.sharing_folder_id,
         BuildType.SHARED_WORKSPACE_CREATION,
+        "shared_workspace",
         label=SHARING_PROJECT_LABEL,
     )
 

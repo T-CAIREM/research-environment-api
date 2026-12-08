@@ -1,5 +1,7 @@
 """Workspace and workbench routes act only on the acting user's own projects."""
 
+import json
+
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -8,7 +10,7 @@ from google.api_core import exceptions as google_exceptions
 
 from research_environment_api.modules.workspace_management import ownership
 
-RECORD_LOOKUP = ownership._creation_recorded
+RECORD_LOOKUP = ownership._creation_record_state
 
 WORKSPACES_FOLDER = "111"
 SHARING_FOLDER = "222"
@@ -60,17 +62,22 @@ def projects(mock_config):
 
 
 @pytest.fixture(autouse=True)
-def creation_records(mocker):
-    """project id -> email recorded as its creator by the API."""
+def creation_records(mocker, monkeypatch):
+    """project id -> email recorded as its creator by the API. Most tests run
+    with the record enforced; TestCreationRecord covers the modes."""
+    monkeypatch.setenv("WORKSPACE_OWNER_RECORD_MODE", "enforce")
     records = {"ws-owner-1": OWNER, "share-owner-1": OWNER}
-    mocker.patch.object(
-        ownership,
-        "_creation_recorded",
-        side_effect=lambda project_id, email, build_type: records.get(
-            project_id, ""
-        ).lower()
-        == email.lower(),
-    )
+
+    def state(project_id, email, build_type):
+        if project_id not in records:
+            return ownership.MISSING
+        return (
+            ownership.MATCH
+            if records[project_id].lower() == email.lower()
+            else ownership.DIFFERENT
+        )
+
+    mocker.patch.object(ownership, "_creation_record_state", side_effect=state)
     return records
 
 
@@ -674,20 +681,62 @@ class TestCollaboratorRoutes:
 
 
 class TestCreationRecord:
-    """The owner label alone is not enough: the API's creation record must
-    name the same user."""
+    """The label decides by default; a missing or different creation record is
+    logged. With WORKSPACE_OWNER_RECORD_MODE=enforce the record must name the
+    user."""
 
-    def test_label_without_record_is_refused(self, projects, creation_records):
+    def events(self, caplog):
+        return [
+            json.loads(r.getMessage())
+            for r in caplog.records
+            if ownership.RECORD_EVENT in r.getMessage()
+        ]
+
+    def test_default_is_log(self, projects, creation_records, monkeypatch, caplog):
+        monkeypatch.delenv("WORKSPACE_OWNER_RECORD_MODE")
+        creation_records.pop("ws-owner-1")
+        assert ownership.require_workspace_owner("ws-owner-1", OWNER)
+        creation_records["share-owner-1"] = OTHER
+        assert ownership.require_shared_workspace_owner("share-owner-1", OWNER)
+        events = self.events(caplog)
+        assert [
+            (e["project_id"], e["kind"], e["outcome"], e["mode"]) for e in events
+        ] == [
+            ("ws-owner-1", "workspace", "missing", "log"),
+            ("share-owner-1", "shared_workspace", "different", "log"),
+        ]
+        logged = " ".join(r.getMessage() for r in caplog.records)
+        assert OWNER not in logged and OTHER not in logged
+
+    def test_matching_record_logs_nothing(self, projects, monkeypatch, caplog):
+        monkeypatch.delenv("WORKSPACE_OWNER_RECORD_MODE")
+        assert ownership.require_workspace_owner("ws-owner-1", OWNER)
+        assert self.events(caplog) == []
+
+    def test_enforce_refuses_without_the_record(self, projects, creation_records):
         creation_records["ws-owner-1"] = OTHER
         with pytest.raises(ownership.NotWorkspaceOwnerError):
             ownership.require_workspace_owner("ws-owner-1", OWNER)
-
-    def test_log_mode_decides_on_the_label(
-        self, projects, creation_records, monkeypatch
-    ):
         creation_records.pop("ws-owner-1")
-        monkeypatch.setenv("WORKSPACE_OWNER_RECORD_MODE", "log")
+        with pytest.raises(ownership.NotWorkspaceOwnerError):
+            ownership.require_workspace_owner("ws-owner-1", OWNER)
+
+    def test_unknown_mode_is_enforce(self, projects, creation_records, monkeypatch):
+        monkeypatch.setenv("WORKSPACE_OWNER_RECORD_MODE", "enforcing")
+        creation_records.pop("ws-owner-1")
+        with pytest.raises(ownership.NotWorkspaceOwnerError):
+            ownership.require_workspace_owner("ws-owner-1", OWNER)
+
+    def test_lookup_failure(self, projects, mocker, monkeypatch, caplog):
+        ownership._creation_record_state.side_effect = (
+            lambda *args: ownership.LOOKUP_FAILED
+        )
+        monkeypatch.delenv("WORKSPACE_OWNER_RECORD_MODE")
         assert ownership.require_workspace_owner("ws-owner-1", OWNER)
+        assert self.events(caplog)[-1]["outcome"] == "lookup_failed"
+        monkeypatch.setenv("WORKSPACE_OWNER_RECORD_MODE", "enforce")
+        with pytest.raises(ownership.OwnershipCheckUnavailableError):
+            ownership.require_workspace_owner("ws-owner-1", OWNER)
 
 
 def test_creation_record_lookup(mock_db_session):
@@ -695,16 +744,22 @@ def test_creation_record_lookup(mock_db_session):
 
     query = mock_db_session.query.return_value
     query.filter.return_value = [(OWNER.upper(),), ("someone@example.org",)]
-    assert RECORD_LOOKUP("p", OWNER, BuildType.WORKSPACE_CREATION) is True
+    assert RECORD_LOOKUP("p", OWNER, BuildType.WORKSPACE_CREATION) == ownership.MATCH
     query.filter.return_value = [("someone@example.org",)]
-    assert RECORD_LOOKUP("p", OWNER, BuildType.WORKSPACE_CREATION) is False
+    assert (
+        RECORD_LOOKUP("p", OWNER, BuildType.WORKSPACE_CREATION) == ownership.DIFFERENT
+    )
+    query.filter.return_value = []
+    assert RECORD_LOOKUP("p", OWNER, BuildType.WORKSPACE_CREATION) == ownership.MISSING
 
 
-def test_record_lookup_failure_is_503(mocker, mock_config):
+def test_record_lookup_failure(mocker, mock_config):
     from research_environment_api.background.enums import BuildType
 
     mocker.patch.object(
         ownership.app, "database_session", side_effect=RuntimeError("db")
     )
-    with pytest.raises(ownership.OwnershipCheckUnavailableError):
+    assert (
         RECORD_LOOKUP("p", OWNER, BuildType.WORKSPACE_CREATION)
+        == ownership.LOOKUP_FAILED
+    )
