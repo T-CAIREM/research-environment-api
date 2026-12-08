@@ -6,14 +6,17 @@
 # into its own environment (the versions differ from the application's pins):
 #
 #     pip install -r requirements-test-libraries.txt
+#     pip install --no-deps --index-url https://download.pytorch.org/whl/cpu \
+#         -r requirements-test-torch.txt
 #     python -m pytest --noconftest \
 #         "research_environment_api/tests/unit/modules/test_export_genuine_files.py::test_generated_files[torch_files]"
 #
 # Run one generator per process, as .github/workflows/export-generated-files.yml
 # does.
 #
-# Python 3.11. CPU builds of PyTorch come from the PyTorch CPU index.
---extra-index-url https://download.pytorch.org/whl/cpu
+# Python 3.11. Every package here comes from PyPI. PyTorch (CPU build) is in
+# requirements-test-torch.txt, installed on its own from the PyTorch CPU index
+# with --no-deps; its dependencies are pinned here.
 
 pytest==9.0.2
 
@@ -31,5 +34,12 @@ safetensors==0.8.0
 scikit-learn==1.9.1
 skl2onnx==1.20.0
 tensorflow==2.22.0
-torch==2.15.0
 xgboost==3.2.0
+
+# PyTorch's dependencies (torch itself: requirements-test-torch.txt)
+filelock==4.2.4
+fsspec==2026.9.0
+jinja2==3.1.6
+networkx==3.6.1
+sympy==1.14.0
+typing-extensions==4.16.0

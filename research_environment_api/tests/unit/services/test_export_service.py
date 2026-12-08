@@ -240,6 +240,15 @@ def refused(request_, code):
     return error.value
 
 
+def refused_unrecorded(request_, records):
+    """Refused before any check runs: no record is written."""
+    with pytest.raises(exceptions.ExportUnavailableError) as error:
+        export.export_object(request_)
+    assert "export_id" not in error.value.extra
+    assert records.stored == [] and records.reserved == []
+    return error.value
+
+
 class TestRefused:
     def test_stranger(self, env, bucket, records):
         add(bucket, "models/model.safetensors", safetensors_bytes())
@@ -318,7 +327,7 @@ class TestRefused:
 
     def test_export_off(self, env, bucket, records, monkeypatch):
         monkeypatch.setenv("MODEL_EXPORT_BUCKET", "")
-        refused(request(), "export_unavailable")
+        refused_unrecorded(request(), records)
 
     @pytest.mark.parametrize(
         "mode, callers",
@@ -330,8 +339,8 @@ class TestRefused:
         add(bucket, "models/model.safetensors", safetensors_bytes())
         monkeypatch.setenv("API_CALLER_ALLOWLIST_MODE", mode)
         monkeypatch.setenv("API_ALLOWED_CALLERS", callers)
-        refused(request(), "export_unavailable")
-        assert records.stored[-1].detail == "caller allow-list is not enforced"
+        error = refused_unrecorded(request(), records)
+        assert error.extra["detail"] == "caller allow-list is not enforced"
         assert export.export_settings()["enabled"] is False
         assert export.quick_exportability("m.safetensors", 10) == (
             False,
@@ -577,11 +586,13 @@ class TestLimits:
 class TestConfiguration:
     """A variable with a value its setting does not accept turns export off."""
 
-    def test_export_is_refused_and_recorded(self, env, bucket, records, monkeypatch):
+    def test_export_is_refused_without_a_record(
+        self, env, bucket, records, monkeypatch
+    ):
         add(bucket, "models/model.safetensors", safetensors_bytes())
         monkeypatch.setenv("MODEL_EXPORT_MAX_BYTES", "-1")
-        refused(request(), "export_unavailable")
-        assert records.stored[-1].detail.startswith(
+        error = refused_unrecorded(request(), records)
+        assert error.extra["detail"].startswith(
             "configuration: MODEL_EXPORT_MAX_BYTES must be 1 or more"
         )
 

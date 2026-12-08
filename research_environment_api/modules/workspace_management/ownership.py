@@ -10,9 +10,11 @@ sharing folder, labelled ``type=data-sharing``, with a shared-workspace
 creation record. Workspace creation grants the owner no project-level role
 that exists for every workspace, so the creation record is the second source.
 
-Users are compared by username (``username_of``): the part of the email
-before the "@", lower-cased. The acting user's email, the owner label and the
-creator's email in the creation record are all compared in that form.
+Users are compared with ``identities.same_identity``: an address in the
+organisation's domain by its username (the part before "@", stripped,
+lower-cased), any other address as the whole address, a label as a
+username. This applies to the acting user, the owner label, the creation
+record and the collaborator record alike.
 
 WORKSPACE_OWNER_RECORD_MODE:
 - ``log`` (default): the label decides; a creation record that is missing,
@@ -46,6 +48,7 @@ Refusals carry a stable code:
 """
 
 import json
+import time
 from dataclasses import dataclass
 from os import environ
 from typing import Optional
@@ -53,6 +56,7 @@ from typing import Optional
 from google.api_core import exceptions as google_exceptions
 
 from research_environment_api.modules.app import app
+from research_environment_api.modules.identities import identity_key, same_identity
 from research_environment_api.modules.logger import logger
 
 OWNER_LABEL = "cloud_identity_username"
@@ -104,9 +108,26 @@ class BillingChangedError(OwnershipError):
 
 
 def username_of(email: str) -> str:
-    """The form users are compared in: the part of the email before the "@",
-    lower-cased. The owner label holds this form."""
-    return (email or "").split("@")[0].strip().lower()
+    """The form owner labels hold: the username of an organisation address
+    (see identities.identity_key)."""
+    return identity_key(email)
+
+
+# Requests without an acting user are logged once per route per process per
+# this many seconds, with the number seen since the last line.
+MISSING_ACTING_USER_LOG_SECONDS = 600
+_missing_acting_user: dict = {}
+
+
+def _log_missing_acting_user(route: str):
+    now = time.monotonic()
+    last, count = _missing_acting_user.get(route, (None, 0))
+    count += 1
+    if last is None or now - last >= MISSING_ACTING_USER_LOG_SECONDS:
+        logger.warning("%s without user_email (%d since the last line)", route, count)
+        _missing_acting_user[route] = (now, 0)
+    else:
+        _missing_acting_user[route] = (last, count)
 
 
 def acting_user_required() -> bool:
@@ -123,7 +144,7 @@ def require_acting_user(user_email: Optional[str], route: str) -> Optional[str]:
         return user_email
     if acting_user_required():
         raise ActingUserRequiredError
-    logger.warning("%s without user_email", route)
+    _log_missing_acting_user(route)
     return None
 
 
@@ -185,8 +206,7 @@ def _creation_record_state(project_id: str, user_email: str, build_type) -> str:
         return LOOKUP_FAILED
     if not invokers:
         return MISSING
-    username = username_of(user_email)
-    if any(username_of(invoker) == username for invoker in invokers):
+    if any(same_identity(invoker, user_email) for invoker in invokers):
         return MATCH
     return DIFFERENT
 
@@ -220,8 +240,9 @@ def _require(
     labels = dict(project.labels)
     if label is not None and labels.get(label[0]) != label[1]:
         raise WorkspaceNotFoundError
-    username = username_of(user_email)
-    if not username or username_of(labels.get(OWNER_LABEL)) != username:
+    if not identity_key(user_email) or not same_identity(
+        labels.get(OWNER_LABEL), user_email
+    ):
         raise NotWorkspaceOwnerError
     state = _creation_record_state(project_id, user_email, build_type)
     if state == MATCH:
@@ -311,19 +332,19 @@ def _is_recorded_collaborator(project_id: str, user_email: str) -> bool:
 
     try:
         with app.database_session() as session:
-            row = (
-                session.query(WorkbenchCollaboratorData.id)
+            emails = [
+                row[0]
+                for row in session.query(WorkbenchCollaboratorData.collaborator_email)
                 .filter(
                     WorkbenchCollaboratorData.workspace_project_id == project_id,
-                    WorkbenchCollaboratorData.collaborator_email == user_email,
                     WorkbenchCollaboratorData.status == CollaboratorStatus.SUCCESS,
                 )
-                .first()
-            )
+                .all()
+            ]
     except Exception as error:
         logger.warning("Collaborator record lookup failed: %s", type(error).__name__)
         raise OwnershipCheckUnavailableError
-    return row is not None
+    return any(same_identity(email, user_email) for email in emails)
 
 
 def _billing_account_name(project_id: str) -> str:

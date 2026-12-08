@@ -3,6 +3,7 @@ import uuid
 from flask import request
 from sqlalchemy.exc import NoResultFound
 
+from research_environment_api.modules.identities import same_identity
 from research_environment_api.modules.monitoring_management import monitoring
 from research_environment_api.modules.workspace_management import ownership
 from research_environment_api.web.decorators import validate_token
@@ -42,7 +43,7 @@ def get_workflow(workflow_id: str):
     user_email = ownership.require_acting_user(
         request.args.get("user_email"), "Workflow lookup"
     )
-    if user_email and (workflow.invoker_email or "").lower() != user_email.lower():
+    if user_email and not same_identity(workflow.invoker_email, user_email):
         return WORKFLOW_NOT_FOUND, 404
     serialized_workflow = schemas.Workflow().dump(workflow)
     return serialized_workflow, 200

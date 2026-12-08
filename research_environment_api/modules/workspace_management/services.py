@@ -7,6 +7,7 @@ from google.cloud.resourcemanager_v3.types.projects import Project as GoogleProj
 
 from research_environment_api.background import enums, schedulers
 from research_environment_api.modules.app import app
+from research_environment_api.modules.identities import same_identity
 from research_environment_api.modules.workbench_management.services import (
     list_workbenches,
 )
@@ -81,6 +82,9 @@ def create_shared_workspace(
 def delete_shared_workspace(
     shared_workspace_deletion: entities.SharedWorkspaceDeletion,
 ):
+    from research_environment_api.modules.sharing_management import access
+
+    access.forget_project(shared_workspace_deletion.workspace_project_id)
     return schedulers.destroy_shared_workspace(shared_workspace_deletion)
 
 
@@ -233,7 +237,7 @@ def _build_workspace_entity(
     gcp_project_id = gcp_project.project_id
     billing_info_entity = _build_billing_entity(gcp_project.name)
     region = gcp_project.labels["region"]
-    is_owner = gcp_project.labels["cloud_identity_username"] == user_email.split("@")[0]
+    is_owner = same_identity(gcp_project.labels["cloud_identity_username"], user_email)
 
     service_errors = []
 
@@ -347,7 +351,9 @@ def _build_shared_workspace_entity(
         if workspace_workflow_in_progress
         else entities.WorkspaceStatus.CREATED
     )
-    is_owner = gcp_project.labels["cloud_identity_username"] == caller_username
+    is_owner = same_identity(
+        gcp_project.labels["cloud_identity_username"], caller_username
+    )
     is_accessible, denial_reason = _compute_accessibility(
         billing_info_entity, service_errors
     )

@@ -61,7 +61,7 @@ from research_environment_api.modules.sharing_management.exceptions import (
     ValidatorFailedError,
 )
 
-PENDING = "pending"
+PENDING = ExportDecision.PENDING.value
 EXPORT_PREFIX = "exports"
 
 # One JSON object per line on stdout, so the container log becomes jsonPayload
@@ -208,7 +208,7 @@ class _Record:
 # --------------------------------------------------------------------------
 
 
-REISSUED = "reissued"
+REISSUED = ExportDecision.REISSUED.value
 # The refusal budget counts findings about the request or the file.
 COUNTED_REFUSALS = (
     "format_not_allowed",
@@ -585,10 +585,12 @@ def export_object(request: entities.ExportSharedBucketObject) -> dict:
         caller=request.caller,
         extension=extension_of(request.full_path),
     )
+    # With export off or its settings invalid nothing is checked and no
+    # record is written.
+    cfg = _load_config()
+    if not cfg.enabled:
+        raise ExportUnavailableError(detail=cfg.disabled_reason)
     try:
-        cfg = _load_config()
-        if not cfg.enabled:
-            raise ExportUnavailableError(detail=cfg.disabled_reason)
         _check_refusal_budget(record, cfg)
         _check_failure_budget(record, cfg)
 

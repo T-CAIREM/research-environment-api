@@ -470,6 +470,22 @@ class TestWorkflowRoute:
         )
         assert response.status_code == 200
 
+    @pytest.mark.parametrize(
+        "asking, found",
+        [
+            (OWNER.upper(), True),
+            (f" {OWNER} ", True),
+            ("owner@other.example", False),
+        ],
+    )
+    def test_invoker_is_compared_by_identity(self, api, workflow, asking, found):
+        response = api.get(
+            f"/workflow/{workflow.id}",
+            query_string={"user_email": asking},
+            headers=AUTH,
+        )
+        assert response.status_code == (200 if found else 404)
+
     def test_other_user_gets_not_found(self, api, workflow):
         response = api.get(
             f"/workflow/{workflow.id}", query_string={"user_email": OTHER}, headers=AUTH
@@ -620,6 +636,13 @@ class TestCollaboratorRoutes:
         )
         assert owner.status_code == 200
         assert remove.call_count == 2
+        other_domain = api.delete(
+            "/workbench/collaborators",
+            json=self.body(OTHER, ["other@another.example"]),
+            headers=AUTH,
+        )
+        assert other_domain.status_code == 403
+        assert remove.call_count == 2
 
     def test_without_user_email_unchanged(self, api, collab):
         assert (
@@ -738,7 +761,7 @@ class TestCreationRecord:
         carries the project number and nothing derived from the user."""
         from research_environment_api.modules.workspace_management import entities
 
-        email = "jane.q.public.researcher@cloud.example.org"
+        email = "jane.q.public.researcher@example.org"
         created = entities.WorkspaceCreation(
             user_email=email, user_groups=[], billing_account_id="ABC"
         )
@@ -786,6 +809,22 @@ class TestCreationRecord:
         creation_records.pop("ws-owner-1")
         with pytest.raises(ownership.NotWorkspaceOwnerError):
             ownership.require_workspace_owner("ws-owner-1", OWNER)
+
+    def test_log_mode_with_the_database_down(
+        self, projects, mocker, monkeypatch, caplog
+    ):
+        """The record lookup itself fails (no stand-in result): in log mode
+        the labelled owner is admitted and the failure is logged."""
+        mocker.patch.object(ownership, "_creation_record_state", RECORD_LOOKUP)
+        mocker.patch.object(
+            ownership.app, "database_session", side_effect=RuntimeError("down")
+        )
+        monkeypatch.delenv("WORKSPACE_OWNER_RECORD_MODE", raising=False)
+        assert ownership.require_workspace_owner("ws-owner-1", OWNER)
+        event = self.events(caplog)[-1]
+        assert event["outcome"] == "lookup_failed" and event["decision"] == "allowed"
+        with pytest.raises(ownership.NotWorkspaceOwnerError):
+            ownership.require_workspace_owner("ws-owner-1", OTHER)
 
     def test_lookup_failure(self, projects, mocker, monkeypatch, caplog):
         ownership._creation_record_state.side_effect = (
@@ -908,19 +947,23 @@ class TestStopWithoutACreationRecord:
 
 class TestUsernameComparison:
     """The acting user, the owner label and the creator in the creation record
-    are compared by username: the part of the email before the "@",
+    are compared with identities.same_identity: an address in the
+    organisation's domain (example.org in these tests) by its username, any
+    other address whole, a label as a username; all stripped and
     lower-cased."""
 
     def test_username_of(self):
         assert ownership.username_of("Jane.Doe@Example.org") == "jane.doe"
         assert ownership.username_of("jane.doe") == "jane.doe"
         assert ownership.username_of("") == ownership.username_of(None) == ""
+        assert ownership.username_of("jane@other.example") == "jane@other.example"
 
     @pytest.mark.parametrize(
         "recorded, state",
         [
             ("owner@example.org", ownership.MATCH),
-            ("owner@former-domain.example", ownership.MATCH),
+            (" Owner@EXAMPLE.org ", ownership.MATCH),
+            ("owner@former-domain.example", ownership.DIFFERENT),
             ("OWNER@Example.Org", ownership.MATCH),
             ("owner.x@example.org", ownership.DIFFERENT),
             ("other@example.org", ownership.DIFFERENT),
@@ -934,18 +977,22 @@ class TestUsernameComparison:
         mock_db_session.query.return_value.filter.return_value = [(recorded,)]
         assert RECORD_LOOKUP("p", OWNER, BuildType.WORKSPACE_CREATION) == state
 
-    def test_owner_whose_address_changed_keeps_the_workspace(
+    def test_case_of_an_organisation_address_does_not_matter(
         self, projects, mocker, mock_db_session
     ):
-        """The record holds the address used at creation; the label holds the
-        username. The same username at a new address is the same owner."""
         mocker.patch.object(ownership, "_creation_record_state", RECORD_LOOKUP)
         mock_db_session.query.return_value.filter.return_value = [
-            ("owner@former-domain.example",)
+            ("owner@example.org",)
         ]
-        assert ownership.require_workspace_owner("ws-owner-1", "Owner@example.org")
+        assert ownership.require_workspace_owner("ws-owner-1", " Owner@Example.ORG ")
         with pytest.raises(ownership.NotWorkspaceOwnerError):
             ownership.require_workspace_owner("ws-owner-1", "owner2@example.org")
+
+    def test_other_domain_with_the_same_username_is_another_user(self, projects):
+        """The label holds a username of the organisation's domain; the same
+        username in another domain does not own the workspace."""
+        with pytest.raises(ownership.NotWorkspaceOwnerError):
+            ownership.require_workspace_owner("ws-owner-1", "owner@other.example")
 
     def test_empty_username_owns_nothing(self, projects):
         projects["ws-owner-1"].labels.pop("cloud_identity_username")
@@ -1270,9 +1317,13 @@ class TestMemberConnectsBilling:
 
 def test_collaborator_record_lookup(mock_db_session):
     query = mock_db_session.query.return_value
-    query.filter.return_value.first.return_value = ("row-id",)
+    query.filter.return_value.all.return_value = [(OTHER,)]
     assert COLLABORATOR_LOOKUP("ws-owner-1", OTHER) is True
-    query.filter.return_value.first.return_value = None
+    assert COLLABORATOR_LOOKUP("ws-owner-1", OTHER.upper()) is True
+    assert COLLABORATOR_LOOKUP("ws-owner-1", "other@another.example") is False
+    query.filter.return_value.all.return_value = [("Other@Example.org",)]
+    assert COLLABORATOR_LOOKUP("ws-owner-1", OTHER) is True
+    query.filter.return_value.all.return_value = []
     assert COLLABORATOR_LOOKUP("ws-owner-1", OTHER) is False
 
 
@@ -1282,3 +1333,28 @@ def test_collaborator_record_lookup_failure(mocker, mock_config):
     )
     with pytest.raises(ownership.OwnershipCheckUnavailableError):
         COLLABORATOR_LOOKUP("ws-owner-1", OTHER)
+
+
+def test_missing_acting_user_is_logged_once_per_interval(mocker, caplog):
+    import logging
+
+    caplog.set_level(logging.WARNING)
+    ownership._missing_acting_user.clear()
+    clock = mocker.patch.object(ownership.time, "monotonic", return_value=1000.0)
+    for _ in range(50):
+        assert ownership.require_acting_user(None, "Workflow lookup") is None
+    ownership.require_acting_user(None, "Quota lookup")
+    lines = [
+        r.getMessage() for r in caplog.records if "without user_email" in r.getMessage()
+    ]
+    assert lines == [
+        "Workflow lookup without user_email (1 since the last line)",
+        "Quota lookup without user_email (1 since the last line)",
+    ]
+    clock.return_value = 1000.0 + ownership.MISSING_ACTING_USER_LOG_SECONDS
+    ownership.require_acting_user(None, "Workflow lookup")
+    lines = [
+        r.getMessage() for r in caplog.records if "without user_email" in r.getMessage()
+    ]
+    assert lines[-1] == "Workflow lookup without user_email (50 since the last line)"
+    ownership._missing_acting_user.clear()

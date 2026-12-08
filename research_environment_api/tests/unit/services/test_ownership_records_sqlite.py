@@ -93,7 +93,8 @@ class TestCreationRecord:
         activity(engine)
         assert self.state() == ownership.MATCH
         assert self.state(OWNER.upper()) == ownership.MATCH
-        assert self.state("owner@new-domain.example") == ownership.MATCH
+        assert self.state(" Owner@Example.ORG ") == ownership.MATCH
+        assert self.state("owner@new-domain.example") == ownership.DIFFERENT
 
     def test_record_naming_another_user(self, engine):
         activity(engine)
