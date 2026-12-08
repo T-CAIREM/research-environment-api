@@ -9,6 +9,7 @@ from research_environment_api.web.sharing_management import (
     sharing_management_bp,
     schemas,
 )
+from research_environment_api.modules.workspace_management import ownership
 from research_environment_api.web.decorators import validate_token
 
 
@@ -34,6 +35,10 @@ def create_shared_bucket():
     """
     body = request.get_json()
     shared_bucket_creation_request = schemas.SharedBucketCreationRequest().load(body)
+    ownership.require_shared_workspace_owner(
+        shared_bucket_creation_request["workspace_project_id"],
+        shared_bucket_creation_request["user_email"],
+    )
     shared_bucket_creation_entity = entities.SharedBucketCreation(
         **shared_bucket_creation_request
     )

@@ -69,6 +69,14 @@ def create_app():
     app.register_blueprint(admin_panel_management_bp, url_prefix="/admin")
     app.register_blueprint(healthcheck_management_bp, url_prefix="/")
 
+    from research_environment_api.modules.workspace_management.ownership import (
+        OwnershipError,
+    )
+
+    @app.errorhandler(OwnershipError)
+    def handle_ownership_error(error):
+        return error.to_dict(), error.status
+
     cache.init_app(app)
 
     persist_apispec(app)

@@ -125,6 +125,9 @@ class ListWorkspaceQuotasRequest(Schema):
 class UpdateWorkspaceBillingAccountRequest(Schema):
     workspace_project_id = fields.Str(required=True)
     billing_account_id = fields.Str(required=True)
+    # Optional for compatibility; when given, the user must own the workspace
+    # and hold a role on the billing account.
+    user_email = fields.Str(validate=validate.Email())
 
 
 class QuotaInfoSchema(Schema):

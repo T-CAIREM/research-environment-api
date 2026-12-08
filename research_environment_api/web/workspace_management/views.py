@@ -1,7 +1,12 @@
 from flask import request
 from collections import defaultdict
 
-from research_environment_api.modules.workspace_management import entities, services
+from research_environment_api.modules.logger import logger
+from research_environment_api.modules.workspace_management import (
+    entities,
+    ownership,
+    services,
+)
 from research_environment_api.web.decorators import validate_token
 from research_environment_api.modules.monitoring_management import (
     entities as monitoring_entities,
@@ -70,6 +75,10 @@ def delete_workspace():
     """
     body = request.get_json()
     workspace_deletion_request = schemas.WorkspaceDeletionRequest().load(body)
+    ownership.require_workspace_owner(
+        workspace_deletion_request["workspace_project_id"],
+        workspace_deletion_request["user_email"],
+    )
     workspace_deletion_entity = entities.WorkspaceDeletion(**workspace_deletion_request)
 
     workbench_activity_id = services.delete_workspace(workspace_deletion_entity)
@@ -178,6 +187,10 @@ def delete_shared_workspace():
     """
     body = request.get_json()
     workspace_deletion_request = schemas.SharedWorkspaceDeletionRequest().load(body)
+    ownership.require_shared_workspace_owner(
+        workspace_deletion_request["workspace_project_id"],
+        workspace_deletion_request["user_email"],
+    )
     workspace_deletion_entity = entities.SharedWorkspaceDeletion(
         **workspace_deletion_request
     )
@@ -252,6 +265,11 @@ def list_workspace_quotas(workspace_project_id: str):
                 type: array
                 items: dict
     """
+    user_email = request.args.get("user_email")
+    if user_email:
+        ownership.require_workspace_owner(workspace_project_id, user_email)
+    else:
+        logger.warning("Quota lookup without user_email; ownership not checked")
     regions = list(constants.AVAILABLE_ZONES.keys())
     workspace_list_quotas_query_entity = monitoring_entities.BaseQuotaMetricsEntity(
         workspace_project_id=workspace_project_id
@@ -305,6 +323,12 @@ def update_workspace_billing_account():
         "workspace_project_id"
     ]
     billing_account_id = update_workspace_billing_account_request["billing_account_id"]
+    user_email = update_workspace_billing_account_request.get("user_email")
+    if user_email:
+        ownership.require_workspace_owner(workspace_project_id, user_email)
+        ownership.require_billing_account_user(billing_account_id, user_email)
+    else:
+        logger.warning("Billing change without user_email; ownership not checked")
 
     services.update_workspace_billing_account(workspace_project_id, billing_account_id)
 

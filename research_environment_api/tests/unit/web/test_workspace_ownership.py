@@ -1,0 +1,457 @@
+"""Workspace and workbench routes act only on the acting user's own projects."""
+
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+from google.api_core import exceptions as google_exceptions
+
+from research_environment_api.modules.workspace_management import ownership
+
+WORKSPACES_FOLDER = "111"
+SHARING_FOLDER = "222"
+OWNER = "owner@example.org"
+OTHER = "other@example.org"
+AUTH = {"Authorization": "Bearer t"}
+
+
+def project(
+    project_id="ws-owner-1",
+    owner="owner",
+    parent=f"folders/{WORKSPACES_FOLDER}",
+    state="ACTIVE",
+    labels=None,
+):
+    return SimpleNamespace(
+        project_id=project_id,
+        name="projects/123456",
+        parent=parent,
+        labels={"cloud_identity_username": owner, **(labels or {})},
+        state=SimpleNamespace(name=state),
+    )
+
+
+@pytest.fixture
+def projects(mock_config):
+    """project id -> project returned by Resource Manager."""
+    known = {
+        "ws-owner-1": project(),
+        "share-owner-1": project(
+            "share-owner-1",
+            parent=f"folders/{SHARING_FOLDER}",
+            labels={"type": "data-sharing"},
+        ),
+    }
+
+    def get_project(name):
+        project_id = name.split("/", 1)[1]
+        if project_id not in known:
+            raise google_exceptions.NotFound(project_id)
+        return known[project_id]
+
+    client = MagicMock()
+    client.get_project.side_effect = get_project
+    mock_config.google_cloud_resource_client = client
+    mock_config.workbenches_parent_project_id = WORKSPACES_FOLDER
+    mock_config.sharing_folder_id = SHARING_FOLDER
+    return known
+
+
+# --------------------------------------------------------------------------
+# The helper
+# --------------------------------------------------------------------------
+
+
+class TestRequireWorkspaceOwner:
+    def test_owner(self, projects):
+        assert (
+            ownership.require_workspace_owner("ws-owner-1", OWNER).project_id
+            == "ws-owner-1"
+        )
+
+    def test_other_user(self, projects):
+        with pytest.raises(ownership.NotWorkspaceOwnerError):
+            ownership.require_workspace_owner("ws-owner-1", OTHER)
+
+    @pytest.mark.parametrize(
+        "change",
+        [
+            {"parent": "folders/999"},
+            {"state": "DELETE_REQUESTED"},
+        ],
+    )
+    def test_not_an_active_workspace(self, projects, change):
+        projects["ws-owner-1"] = project(**change)
+        with pytest.raises(ownership.WorkspaceNotFoundError):
+            ownership.require_workspace_owner("ws-owner-1", OWNER)
+
+    def test_unknown_or_malformed_project(self, projects):
+        for project_id in ("missing", "", "a/b"):
+            with pytest.raises(ownership.WorkspaceNotFoundError):
+                ownership.require_workspace_owner(project_id, OWNER)
+
+    def test_permission_denied_reads_as_not_found(self, projects, mock_config):
+        mock_config.google_cloud_resource_client.get_project.side_effect = (
+            google_exceptions.PermissionDenied("x")
+        )
+        with pytest.raises(ownership.WorkspaceNotFoundError):
+            ownership.require_workspace_owner("ws-owner-1", OWNER)
+
+    def test_lookup_failure_refuses_and_is_not_cached(self, projects, mock_config):
+        get_project = mock_config.google_cloud_resource_client.get_project
+        ok = get_project.side_effect
+        get_project.side_effect = google_exceptions.ServiceUnavailable("x")
+        with pytest.raises(ownership.OwnershipCheckUnavailableError):
+            ownership.require_workspace_owner("ws-owner-1", OWNER)
+        get_project.side_effect = ok
+        assert ownership.require_workspace_owner("ws-owner-1", OWNER)
+
+    def test_sharing_project_is_not_a_workspace(self, projects):
+        with pytest.raises(ownership.WorkspaceNotFoundError):
+            ownership.require_workspace_owner("share-owner-1", OWNER)
+
+
+class TestRequireSharedWorkspaceOwner:
+    def test_owner(self, projects):
+        assert ownership.require_shared_workspace_owner("share-owner-1", OWNER)
+
+    def test_other_user(self, projects):
+        with pytest.raises(ownership.NotWorkspaceOwnerError):
+            ownership.require_shared_workspace_owner("share-owner-1", OTHER)
+
+    def test_needs_the_sharing_label(self, projects):
+        projects["share-owner-1"] = project(
+            "share-owner-1", parent=f"folders/{SHARING_FOLDER}"
+        )
+        with pytest.raises(ownership.WorkspaceNotFoundError):
+            ownership.require_shared_workspace_owner("share-owner-1", OWNER)
+
+    def test_workspace_is_not_a_sharing_project(self, projects):
+        with pytest.raises(ownership.WorkspaceNotFoundError):
+            ownership.require_shared_workspace_owner("ws-owner-1", OWNER)
+
+
+class TestRequireBillingAccountUser:
+    def test_role_needed(self, mocker):
+        from research_environment_api.modules.billing_management import services
+
+        role = mocker.patch.object(services, "_billing_account_role_for")
+        role.return_value = "owner"
+        ownership.require_billing_account_user("ABC-123", OWNER)
+        assert role.call_args.args == (OWNER, "billingAccounts/ABC-123")
+        role.return_value = None
+        with pytest.raises(ownership.NotBillingAccountUserError):
+            ownership.require_billing_account_user("ABC-123", OWNER)
+        role.side_effect = google_exceptions.PermissionDenied("x")
+        with pytest.raises(ownership.NotBillingAccountUserError):
+            ownership.require_billing_account_user("ABC-123", OWNER)
+        role.side_effect = google_exceptions.ServiceUnavailable("x")
+        with pytest.raises(ownership.OwnershipCheckUnavailableError):
+            ownership.require_billing_account_user("ABC-123", OWNER)
+        with pytest.raises(ownership.NotBillingAccountUserError):
+            ownership.require_billing_account_user("billingAccounts/x", OWNER)
+
+
+# --------------------------------------------------------------------------
+# Routes
+# --------------------------------------------------------------------------
+
+
+@pytest.fixture
+def keep_swagger_file(mocker):
+    mocker.patch("research_environment_api.web.app.persist_apispec")
+
+
+@pytest.fixture
+def app(keep_swagger_file, app):
+    return app
+
+
+@pytest.fixture
+def api(client, mocker, projects):
+    from research_environment_api.web import decorators
+
+    mocker.patch.object(
+        decorators.id_token,
+        "verify_oauth2_token",
+        return_value={"aud": decorators.AUDIENCE, "sub": "1"},
+    )
+    return client
+
+
+@pytest.fixture
+def scheduled(mocker):
+    from research_environment_api.modules.workbench_management import services as wb
+    from research_environment_api.modules.workspace_management import services as ws
+
+    names = {
+        "workbench_create": (wb, "schedule_workbench_create"),
+        "workbench_stop": (wb, "schedule_workbench_stop"),
+        "workbench_start": (wb, "schedule_workbench_start"),
+        "workbench_update": (wb, "schedule_workbench_update"),
+        "workbench_destroy": (wb, "schedule_workbench_destroy"),
+        "certificate": (wb, "schedule_workbench_ssl_certificate_renewal"),
+        "workspace_delete": (ws, "delete_workspace"),
+        "shared_workspace_delete": (ws, "delete_shared_workspace"),
+        "billing": (ws, "update_workspace_billing_account"),
+    }
+    return {
+        key: mocker.patch.object(module, attr, return_value="workflow-1")
+        for key, (module, attr) in names.items()
+    }
+
+
+def workbench_body(user_email, project_id="ws-owner-1", **extra):
+    return {
+        "workbench_type": "jupyter",
+        "workspace_project_id": project_id,
+        "user_email": user_email,
+        "workbench_resource_id": "jupyter-abc",
+        **extra,
+    }
+
+
+ROUTES = [
+    ("put", "/workbench/stop", "workbench_stop", {}),
+    ("put", "/workbench/start", "workbench_start", {}),
+    ("put", "/workbench/update", "workbench_update", {"machine_type": "n1-standard-1"}),
+    ("delete", "/workbench/destroy", "workbench_destroy", {}),
+]
+
+
+class TestWorkbenchRoutes:
+    @pytest.mark.parametrize("method, path, key, extra", ROUTES)
+    def test_owner_is_allowed(self, api, scheduled, method, path, key, extra):
+        response = getattr(api, method)(
+            path, json=workbench_body(OWNER, **extra), headers=AUTH
+        )
+        assert response.status_code == 200
+        scheduled[key].assert_called_once()
+
+    @pytest.mark.parametrize("method, path, key, extra", ROUTES)
+    def test_other_user_is_refused(self, api, scheduled, method, path, key, extra):
+        """A collaborator or any other user sending the owner's project id."""
+        response = getattr(api, method)(
+            path, json=workbench_body(OTHER, **extra), headers=AUTH
+        )
+        assert response.status_code == 403
+        assert response.get_json()["error"] == "not_authorized"
+        scheduled[key].assert_not_called()
+
+    @pytest.mark.parametrize("method, path, key, extra", ROUTES)
+    def test_unknown_project_is_not_found(
+        self, api, scheduled, method, path, key, extra
+    ):
+        body = workbench_body(OWNER, project_id="missing", **extra)
+        response = getattr(api, method)(path, json=body, headers=AUTH)
+        assert response.status_code == 404
+        scheduled[key].assert_not_called()
+
+    def test_certificate_renewal(self, api, scheduled):
+        body = {
+            "workspace_project_id": "ws-owner-1",
+            "workbench_resource_id": "rstudio-abc",
+        }
+        refused = api.put(
+            "/workbench/renew-ssl-certificate",
+            json={**body, "user_email": OTHER},
+            headers=AUTH,
+        )
+        assert refused.status_code == 403
+        scheduled["certificate"].assert_not_called()
+        allowed = api.put(
+            "/workbench/renew-ssl-certificate",
+            json={**body, "user_email": OWNER},
+            headers=AUTH,
+        )
+        assert allowed.status_code == 200
+
+    def test_create_in_another_users_workspace(self, api, scheduled, mocker):
+        from research_environment_api.modules.workbench_management import services
+
+        gpu = mocker.patch.object(services, "validate_gpu_accelerator")
+        body = {
+            "workbench_type": "jupyter",
+            "workspace_project_id": "ws-owner-1",
+            "user_email": OTHER,
+            "dataset_identifier": "ds",
+            "bucket_name": "b",
+            "machine_type": "n1-standard-1",
+            "memory": 3.75,
+            "cpu": 1,
+            "disk_size": 100,
+            "user_groups": [],
+            "region": "us-central1",
+            "gpu_accelerator_type": "nvidia-tesla-t4",
+        }
+        response = api.post("/workbench/create", json=body, headers=AUTH)
+        assert response.status_code == 403
+        scheduled["workbench_create"].assert_not_called()
+        gpu.assert_not_called()
+
+
+class TestWorkspaceRoutes:
+    def test_delete_workspace(self, api, scheduled):
+        body = {"workspace_project_id": "ws-owner-1", "billing_account_id": "A"}
+        refused = api.delete(
+            "/workspace/delete", json={**body, "user_email": OTHER}, headers=AUTH
+        )
+        assert refused.status_code == 403
+        scheduled["workspace_delete"].assert_not_called()
+        allowed = api.delete(
+            "/workspace/delete", json={**body, "user_email": OWNER}, headers=AUTH
+        )
+        assert allowed.status_code == 201
+        scheduled["workspace_delete"].assert_called_once()
+
+    def test_delete_workspace_refuses_a_sharing_project(self, api, scheduled):
+        body = {
+            "workspace_project_id": "share-owner-1",
+            "billing_account_id": "A",
+            "user_email": OWNER,
+        }
+        assert (
+            api.delete("/workspace/delete", json=body, headers=AUTH).status_code == 404
+        )
+        scheduled["workspace_delete"].assert_not_called()
+
+    def test_delete_shared_workspace(self, api, scheduled):
+        body = {"workspace_project_id": "share-owner-1", "billing_account_id": "A"}
+        refused = api.delete(
+            "/workspace/shared/delete", json={**body, "user_email": OTHER}, headers=AUTH
+        )
+        assert refused.status_code == 403
+        scheduled["shared_workspace_delete"].assert_not_called()
+        allowed = api.delete(
+            "/workspace/shared/delete", json={**body, "user_email": OWNER}, headers=AUTH
+        )
+        assert allowed.status_code == 200
+
+    def test_quota_lookup(self, api, mocker):
+        from research_environment_api.modules.monitoring_management import services
+
+        mocker.patch.object(services, "check_google_quotas", return_value=[])
+        refused = api.get(
+            "/workspace/quotas/ws-owner-1",
+            query_string={"user_email": OTHER},
+            headers=AUTH,
+        )
+        assert refused.status_code == 403
+        allowed = api.get(
+            "/workspace/quotas/ws-owner-1",
+            query_string={"user_email": OWNER},
+            headers=AUTH,
+        )
+        assert allowed.status_code == 200
+
+    def test_billing_change(self, api, scheduled, mocker):
+        from research_environment_api.modules.billing_management import services
+
+        role = mocker.patch.object(
+            services, "_billing_account_role_for", return_value="owner"
+        )
+        body = {"workspace_project_id": "ws-owner-1", "billing_account_id": "ABC"}
+        refused = api.post(
+            "/workspace/update_billing",
+            json={**body, "user_email": OTHER},
+            headers=AUTH,
+        )
+        assert refused.status_code == 403
+        role.return_value = None
+        refused = api.post(
+            "/workspace/update_billing",
+            json={**body, "user_email": OWNER},
+            headers=AUTH,
+        )
+        assert refused.status_code == 403
+        scheduled["billing"].assert_not_called()
+        role.return_value = "shared_user"
+        allowed = api.post(
+            "/workspace/update_billing",
+            json={**body, "user_email": OWNER},
+            headers=AUTH,
+        )
+        assert allowed.status_code == 200
+        scheduled["billing"].assert_called_once_with("ws-owner-1", "ABC")
+
+    def test_lookup_failure_is_503(self, api, scheduled, mock_config):
+        mock_config.google_cloud_resource_client.get_project.side_effect = (
+            google_exceptions.ServiceUnavailable("x")
+        )
+        body = {
+            "workspace_project_id": "ws-owner-1",
+            "billing_account_id": "A",
+            "user_email": OWNER,
+        }
+        response = api.delete("/workspace/delete", json=body, headers=AUTH)
+        assert response.status_code == 503
+        assert response.get_json()["error"] == "ownership_check_unavailable"
+        scheduled["workspace_delete"].assert_not_called()
+
+
+class TestSharedBucketCreation:
+    def test_bucket_only_in_own_sharing_project(self, api, mocker):
+        from research_environment_api.modules.sharing_management import services
+
+        create = mocker.patch.object(services, "create_shared_bucket")
+        body = {
+            "region": "us-central1",
+            "workspace_project_id": "share-owner-1",
+            "user_defined_bucket_name": "models",
+        }
+        refused = api.post(
+            "/sharing/bucket/create", json={**body, "user_email": OTHER}, headers=AUTH
+        )
+        assert refused.status_code == 403
+        create.assert_not_called()
+        allowed = api.post(
+            "/sharing/bucket/create", json={**body, "user_email": OWNER}, headers=AUTH
+        )
+        assert allowed.status_code == 201
+        create.assert_called_once()
+
+
+class TestWorkflowRoute:
+    @pytest.fixture
+    def workflow(self, mocker):
+        from research_environment_api.background.enums import BuildType
+        from research_environment_api.modules.monitoring_management import monitoring
+
+        record = SimpleNamespace(
+            id="0b7e6a0e-8a63-4a59-9f4e-2a8c2d3d9a11",
+            invoker_email=OWNER,
+            workbench_id=None,
+            build_type=BuildType.WORKSPACE_CREATION,
+            build_status=None,
+            workspace_id="ws-owner-1",
+            build_error_information=None,
+        )
+        mocker.patch.object(monitoring, "get_workflow", return_value=record)
+        return record
+
+    def test_read_by_the_user_it_was_started_for(self, api, workflow):
+        response = api.get(
+            f"/workflow/{workflow.id}", query_string={"user_email": OWNER}, headers=AUTH
+        )
+        assert response.status_code == 200
+
+    def test_other_user_gets_not_found(self, api, workflow):
+        response = api.get(
+            f"/workflow/{workflow.id}", query_string={"user_email": OTHER}, headers=AUTH
+        )
+        assert response.status_code == 404
+        assert response.get_json()["error"] == "not_found"
+
+    def test_malformed_or_unknown_id(self, api, mocker):
+        from sqlalchemy.exc import NoResultFound
+
+        from research_environment_api.modules.monitoring_management import monitoring
+
+        mocker.patch.object(monitoring, "get_workflow", side_effect=NoResultFound())
+        assert api.get("/workflow/not-a-uuid", headers=AUTH).status_code == 404
+        assert (
+            api.get(
+                "/workflow/0b7e6a0e-8a63-4a59-9f4e-2a8c2d3d9a11", headers=AUTH
+            ).status_code
+            == 404
+        )

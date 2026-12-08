@@ -7,9 +7,7 @@ from research_environment_api.web.workbench_management import (
     schemas,
     workbench_management_bp,
 )
-from research_environment_api.modules.workspace_management import (
-    services as workspace_services,
-)
+from research_environment_api.modules.workspace_management import ownership
 
 
 @workbench_management_bp.post("/create")
@@ -34,6 +32,10 @@ def create_workbench():
     """
     body = request.get_json()
     workbench_creation_request = schemas.WorkbenchCreateRequest().load(body)
+    workspace = ownership.require_workspace_owner(
+        workbench_creation_request["workspace_project_id"],
+        workbench_creation_request["user_email"],
+    )
 
     selected_gpu = workbench_creation_request.get("gpu_accelerator_type")
     if selected_gpu and not services.validate_gpu_accelerator(
@@ -45,11 +47,6 @@ def create_workbench():
             "error": f"'{selected_gpu}' is not available in GCP. Please try another GPU option."
         }, 500
 
-    # Serves as a form of input validation - is this user the owner of the specified workspace.
-    username, domain = workbench_creation_request["user_email"].split("@")
-    workspace = workspace_services.get_active_google_project(
-        project_id=workbench_creation_request["workspace_project_id"], username=username
-    )
     workspace_numeric_id = workspace.name.split("/")[-1]
 
     workbench_entity = entities.WorkbenchCreate(
@@ -86,6 +83,9 @@ def stop_workbench():
     """
     body = request.get_json()
     workbench_stop_request = schemas.WorkbenchToggleStateRequest().load(body)
+    ownership.require_workspace_owner(
+        workbench_stop_request["workspace_project_id"], workbench_stop_request["user_email"]
+    )
     workbench_stop_entity = entities.WorkbenchToggleState(**workbench_stop_request)
     workbench_activity_id = services.schedule_workbench_stop(workbench_stop_entity)
     workflow_identifier = schemas.WorkbenchWorkflowIdentifier().dump(
@@ -117,6 +117,9 @@ def start_workbench():
     """
     body = request.get_json()
     workbench_stop_request = schemas.WorkbenchToggleStateRequest().load(body)
+    ownership.require_workspace_owner(
+        workbench_stop_request["workspace_project_id"], workbench_stop_request["user_email"]
+    )
     workbench_stop_entity = entities.WorkbenchToggleState(**workbench_stop_request)
     workbench_activity_id = services.schedule_workbench_start(workbench_stop_entity)
     workflow_identifier = schemas.WorkbenchWorkflowIdentifier().dump(
@@ -148,6 +151,9 @@ def update_workbench():
     """
     body = request.get_json()
     workbench_update_request = schemas.WorkbenchUpdateRequest().load(body)
+    ownership.require_workspace_owner(
+        workbench_update_request["workspace_project_id"], workbench_update_request["user_email"]
+    )
     workbench_update_entity = entities.WorkbenchUpdate(**workbench_update_request)
     workbench_activity_id = services.schedule_workbench_update(workbench_update_entity)
     workflow_identifier = schemas.WorkbenchWorkflowIdentifier().dump(
@@ -179,6 +185,9 @@ def destroy_workbench():
     """
     body = request.get_json()
     workbench_destroy_request = schemas.WorkbenchDestroyRequest().load(body)
+    ownership.require_workspace_owner(
+        workbench_destroy_request["workspace_project_id"], workbench_destroy_request["user_email"]
+    )
     workbench_destroy_entity = entities.WorkbenchDestroy(**workbench_destroy_request)
     workbench_activity_id = services.schedule_workbench_destroy(
         workbench_destroy_entity
@@ -397,6 +406,9 @@ def renew_rstudio_ssl_certificate():
     """
     body = request.get_json()
     workbench_renewal_request = schemas.WorkbenchRenewSSLCertificateRequest().load(body)
+    ownership.require_workspace_owner(
+        workbench_renewal_request["workspace_project_id"], workbench_renewal_request["user_email"]
+    )
     workbench_renewal_entity = entities.WorkbenchRenewSSLCertificate(
         workbench_type=entities.WorkbenchType.RSTUDIO.value, **workbench_renewal_request
     )
