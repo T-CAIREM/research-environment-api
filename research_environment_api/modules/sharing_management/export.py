@@ -203,7 +203,9 @@ class _Record:
     )
 
     def columns(self) -> dict:
-        return {name: getattr(self, name) for name in self.COLUMNS}
+        values = {name: getattr(self, name) for name in self.COLUMNS}
+        values["user_key"] = identity_key(self.user_email)
+        return values
 
     def log_payload(self) -> dict:
         payload = {"event": "model_export", "export_id": str(self.export_id)}
@@ -239,6 +241,20 @@ class RecordNotStoredError(Exception):
     pass
 
 
+def user_filter(user_email: str):
+    """The rows of the same user under the identity rule: by the stored
+    identity key, or by the address (case aside) for rows stored without
+    one."""
+    return or_(
+        models.ExportRecord.user_key == identity_key(user_email),
+        and_(
+            models.ExportRecord.user_key.is_(None),
+            func.lower(models.ExportRecord.user_email)
+            == str(user_email or "").strip().lower(),
+        ),
+    )
+
+
 def _store_final(record: _Record, required: bool = False):
     """Insert or update the record's row, then log it. With ``required`` a
     failed write raises RecordNotStoredError and nothing is logged as done."""
@@ -251,6 +267,8 @@ def _store_final(record: _Record, required: bool = False):
                         id=record.export_id, created_at=record.created_at
                     )
                     session.add(row)
+                if row.decision != record.decision:
+                    row.state_changed_at = datetime.now(timezone.utc)
                 for name, value in record.columns().items():
                     setattr(row, name, value)
     except Exception:
@@ -321,7 +339,7 @@ def _check_refusal_budget(record: _Record, cfg):
         refusals = (
             session.query(func.count(models.ExportRecord.id))
             .filter(
-                models.ExportRecord.user_email == record.user_email,
+                user_filter(record.user_email),
                 models.ExportRecord.decision == ExportDecision.REFUSED.value,
                 models.ExportRecord.reason.in_(COUNTED_REFUSALS),
                 models.ExportRecord.created_at >= _window_start(record, cfg),
@@ -348,7 +366,7 @@ def _check_failure_budget(record: _Record, cfg):
                 func.min(models.ExportRecord.created_at),
             )
             .filter(
-                models.ExportRecord.user_email == record.user_email,
+                user_filter(record.user_email),
                 models.ExportRecord.decision == ExportDecision.REFUSED.value,
                 models.ExportRecord.reason == VALIDATOR_FAILURE,
                 models.ExportRecord.created_at >= _window_start(record, cfg),
@@ -377,7 +395,7 @@ def _previous_export(record: _Record, cfg):
         rows = (
             session.query(models.ExportRecord)
             .filter(
-                models.ExportRecord.user_email == record.user_email,
+                user_filter(record.user_email),
                 models.ExportRecord.bucket_name == record.bucket_name,
                 models.ExportRecord.object_name == record.object_name,
                 models.ExportRecord.object_generation == record.object_generation,
@@ -456,7 +474,7 @@ def _reserve(record: _Record, cfg: export_config.ExportConfig):
                     func.min(models.ExportRecord.created_at),
                 )
                 .filter(
-                    models.ExportRecord.user_email == record.user_email,
+                    user_filter(record.user_email),
                     _counted(record, cfg),
                     models.ExportRecord.created_at >= window_start,
                 )
@@ -492,14 +510,18 @@ def _reserve(record: _Record, cfg: export_config.ExportConfig):
                 held = (
                     session.query(func.count(models.ExportRecord.id))
                     .filter(
-                        models.ExportRecord.user_email == record.user_email,
+                        user_filter(record.user_email),
                         _held(record, cfg),
                     )
                     .scalar()
                 )
                 if held >= cfg.max_pending_per_user:
                     raise TooManyPendingError(detail=f"{held} requests held")
-            row = models.ExportRecord(id=record.export_id, created_at=record.created_at)
+            row = models.ExportRecord(
+                id=record.export_id,
+                created_at=record.created_at,
+                state_changed_at=record.created_at,
+            )
             for name, value in record.columns().items():
                 setattr(row, name, value)
             session.add(row)

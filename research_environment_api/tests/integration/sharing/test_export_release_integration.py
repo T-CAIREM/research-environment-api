@@ -42,12 +42,15 @@ def sessions(app, db_engine, mocker, monkeypatch):
     yield
     with Session(db_engine) as session, session.begin():
         ids = [
-            r.id for r in session.query(models.ExportRecord).filter_by(user_email=USER)
+            r.id
+            for r in session.query(models.ExportRecord).filter(export.user_filter(USER))
         ]
         session.query(models.ExportActionRecord).filter(
             models.ExportActionRecord.export_id.in_(ids)
         ).delete(synchronize_session=False)
-        session.query(models.ExportRecord).filter_by(user_email=USER).delete()
+        session.query(models.ExportRecord).filter(
+            models.ExportRecord.id.in_(ids)
+        ).delete(synchronize_session=False)
 
 
 def stored(decision="pending_release", hold_seconds=3600, name="m.pt", size=10):
@@ -135,6 +138,31 @@ def test_held_requests_count_towards_the_volume_limit(sessions):
             ),
             cfg,
         )
+
+
+def test_two_spellings_share_the_limits(sessions, db_engine):
+    stored(size=60)
+    spelled = " " + USER.upper()
+    cfg = replace(export_config.load(), user_limit_bytes_held=100, user_limit_count=0)
+    with pytest.raises(QuotaExceededError):
+        export._reserve(
+            export._Record(
+                export_id=uuid.uuid4(),
+                user_email=spelled,
+                bucket_name="shared-bucket",
+                object_name="models/c.pt",
+                size_bytes=50,
+            ),
+            cfg,
+        )
+    with Session(db_engine) as session:
+        keys = {
+            row.user_key
+            for row in session.query(models.ExportRecord).filter(
+                export.user_filter(spelled)
+            )
+        }
+    assert keys == {"hold-user"}
 
 
 def test_staff_and_requester_routes(sessions, client):

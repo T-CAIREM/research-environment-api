@@ -742,7 +742,9 @@ class TestCopyIdempotence:
         actions = [a.action for a in rows(engine, models.ExportActionRecord)]
         assert actions == ["copy_failed"]
 
-    def test_record_moved_on_during_the_copy(self, queued, bucket, engine, mocker):
+    def test_record_moved_on_during_the_copy(
+        self, queued, bucket, engine, mocker, copies, caplog_events
+    ):
         export_id = held(bucket)["export_id"]
         original = export.copy_name
 
@@ -753,7 +755,19 @@ class TestCopyIdempotence:
 
         mocker.patch.object(export, "copy_name", side_effect=refuse_meanwhile)
         assert export_release.complete_copy(export_id) == "moved"
-        assert rows(engine)[0].decision == "refused"
+        (copy,) = copies.values()
+        (row,) = rows(engine)
+        # The finished copy is kept on the refused record and recorded.
+        assert row.decision == "refused"
+        assert (row.export_object, row.export_generation) == (
+            copy.name,
+            copy.generation,
+        )
+        (action,) = rows(engine, models.ExportActionRecord)
+        assert (action.action, action.note) == ("copy_unattached", copy.name)
+        (event,) = events(caplog_events)
+        assert event["transition"] == "copy_unattached"
+        assert event["object_name"] == copy.name
 
     def test_stalled_copy_is_queued_once_then_refused(
         self, queued, bucket, engine, monkeypatch, caplog_events
@@ -844,13 +858,14 @@ class TestHourlyTask:
 
         monkeypatch.setenv("MODEL_EXPORT_BUCKET", "audit")
         mocker.patch.object(export_release, "expire_holds", return_value=2)
+        mocker.patch.object(export_release, "sweep_unfinished_checks", return_value=1)
         mocker.patch.object(
             export_release,
             "sweep_stale_copies",
             side_effect=exceptions.ExportUnavailableError(),
         )
         mocker.patch.object(export_release, "delete_unreleased_copies", return_value=0)
-        assert tasks.expire_held_exports() == (2, None, 0)
+        assert tasks.expire_held_exports() == (2, 1, None, 0)
 
     def test_only_the_copy_task_is_acknowledged_late(self):
         from research_environment_api.background import tasks
@@ -859,3 +874,133 @@ class TestHourlyTask:
         assert tasks.copy_held_export.reject_on_worker_lost is True
         assert not tasks.expire_held_exports.acks_late
         assert not tasks.mark_monitoring_entry_for_stale_workbenches.acks_late
+
+
+class TestOneRequesterTwoSpellings:
+    def test_same_request_and_pending_cap(self, hold, bucket, monkeypatch):
+        first = held(bucket)["export_id"]
+        assert held(bucket, email="Owner@Example.ORG")["export_id"] == first
+        monkeypatch.setenv("MODEL_EXPORT_MAX_PENDING_PER_USER", "1")
+        with pytest.raises(exceptions.TooManyPendingError):
+            held(bucket, email="OWNER@example.org", path="models/b.safetensors")
+        listed = export_release.list_requests(" owner@EXAMPLE.org")
+        states = sorted((v["state"], v.get("error")) for v in listed)
+        assert states == [("pending_release", None), ("refused", "too_many_pending")]
+
+
+class TestQueueOrder:
+    @pytest.fixture
+    def queued(self, hold, mocker):
+        return mocker.patch(
+            "research_environment_api.background.tasks.copy_held_export.apply_async"
+        )
+
+    def test_ordered_by_when_the_copy_was_in_place(self, queued, bucket):
+        first = held(bucket, path="models/a.safetensors")["export_id"]
+        second = held(bucket, path="models/b.safetensors")["export_id"]
+        checking = export_release.staff_list(STAFF, "checking")["exports"]
+        assert [v["export_id"] for v in checking] == [first, second]
+        assert export_release.complete_copy(second) == "pending_release"
+        assert export_release.complete_copy(first) == "pending_release"
+        listed = export_release.staff_list(STAFF, None)["exports"]
+        assert [v["export_id"] for v in listed] == [second, first]
+        assert listed[0]["state_changed_at"] <= listed[1]["state_changed_at"]
+        page = export_release.staff_list(STAFF, None, limit=1)
+        rest = export_release.staff_list(STAFF, None, 1, page["next_cursor"])
+        assert [v["export_id"] for v in rest["exports"]] == [first]
+
+    @pytest.mark.parametrize("cursor", ["not-base64!", "bm8tc2VwYXJhdG9y"])
+    def test_bad_cursor_is_not_found(self, hold, bucket, cursor):
+        with pytest.raises(exceptions.NotFoundError):
+            export_release.staff_list(STAFF, None, 50, cursor)
+
+
+class TestExpiredReason:
+    def test_unreviewed_and_link_window(self, hold, bucket, engine):
+        unreviewed = held(bucket, path="models/a.safetensors")["export_id"]
+        released = held(bucket, path="models/b.safetensors")["export_id"]
+        export_release.release(STAFF, released)
+        past = datetime.now(timezone.utc) - timedelta(days=30)
+        with Session(engine) as session, session.begin():
+            for row in session.query(models.ExportRecord):
+                if row.decision == "pending_release":
+                    row.hold_expires_at = past
+                else:
+                    row.reviewed_at = past
+        assert export_release.expire_holds() == 2
+        view = export_release.get_request(unreviewed, OWNER)
+        assert (view["state"], view["expired_reason"]) == ("expired", "unreviewed")
+        view = export_release.get_request(released, OWNER)
+        assert (view["state"], view["expired_reason"]) == ("expired", "link_window")
+
+
+class TestUnfinishedChecks:
+    def pending(self, engine, age_seconds, **fields):
+        moment = datetime.now(timezone.utc) - timedelta(seconds=age_seconds)
+        record = export._Record(
+            export_id=__import__("uuid").uuid4(),
+            user_email=OWNER,
+            bucket_name="b",
+            object_name="m.pt",
+            created_at=moment,
+        )
+        for name, value in fields.items():
+            setattr(record, name, value)
+        export._store_final(record)
+        return str(record.export_id)
+
+    def test_request_that_ended_during_the_check_is_refused(
+        self, hold, engine, caplog_events
+    ):
+        # Slot wait 5 s + request budget 45 s + 300 s.
+        old = self.pending(engine, 400)
+        recent = self.pending(engine, 200)
+        copying = self.pending(engine, 400, content_check="passed")
+        assert export_release.sweep_unfinished_checks() == 1
+        decisions = {str(r.id): (r.decision, r.reason) for r in rows(engine)}
+        assert decisions[old] == ("refused", "check_did_not_finish")
+        assert decisions[recent] == ("pending", None)
+        assert decisions[copying] == ("pending", None)
+        assert [e["transition"] for e in events(caplog_events)] == [
+            "check_not_finished"
+        ]
+        (action,) = rows(engine, models.ExportActionRecord)
+        assert action.action == "check_not_finished"
+        assert export_release.sweep_unfinished_checks() == 0
+
+    def test_auto_mode_allows_for_the_copy(self, hold, engine, monkeypatch):
+        monkeypatch.setenv("MODEL_EXPORT_RELEASE_MODE", "auto")
+        self.pending(engine, 400)
+        assert export_release.sweep_unfinished_checks() == 0
+        self.pending(engine, 400 + 1800)
+        assert export_release.sweep_unfinished_checks() == 1
+
+
+class TestSettingsReadOnce:
+    def test_link_window_has_one_strict_reading(self, hold, monkeypatch):
+        from research_environment_api.modules.sharing_management import (
+            export_config,
+        )
+
+        monkeypatch.setenv("MODEL_EXPORT_RELEASED_LINK_WINDOW_SECONDS", "0")
+        with pytest.raises(export_config.ConfigurationError):
+            export_release.expire_holds()
+        with pytest.raises(export_config.ConfigurationError):
+            export_config.load()
+        monkeypatch.setenv("MODEL_EXPORT_RELEASED_LINK_WINDOW_SECONDS", "120")
+        assert export_release._link_window_seconds() == 120
+
+    def test_empty_staff_list_is_logged_once(self, hold, monkeypatch, mocker):
+        from research_environment_api.modules.sharing_management import (
+            export_config,
+        )
+
+        monkeypatch.setenv("MODEL_EXPORT_STAFF", "")
+        monkeypatch.setattr(export_config, "_warned", set())
+        warning = mocker.patch.object(export_config.logger, "warning")
+        export_config.load()
+        export_config.load()
+        assert warning.call_count == 1
+        monkeypatch.setenv("MODEL_EXPORT_STAFF", STAFF)
+        export_config.load()
+        assert warning.call_count == 1

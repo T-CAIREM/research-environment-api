@@ -10,17 +10,23 @@ requester asks for a short-lived link to the audit copy, and their access to
 the shared bucket and the source object's generation are checked again at
 that moment. A request nobody reviews expires after
 MODEL_EXPORT_RELEASE_HOLD_SECONDS; a released request can obtain links for
-MODEL_EXPORT_RELEASED_LINK_WINDOW_SECONDS.
+MODEL_EXPORT_RELEASED_LINK_WINDOW_SECONDS (the window bounds when a link is
+issued; a link works for its own lifetime, MODEL_EXPORT_HELD_LINK_SECONDS,
+even past the window's end).
 
 The copy is idempotent: the copy's name is fixed by the record, and a copy
 already in place for the record (its metadata names the record and the
 checked generation) is taken as done. Every state change of a record is a
 compare-and-set under a row lock. A ``checking`` record whose copy has not
 finished within MODEL_EXPORT_HELD_COPY_ALLOWANCE_SECONDS is queued once more,
-then refused ``copy_not_completed``.
+then refused ``copy_not_completed``; a record that never got a check result
+(its request ended during the check) is refused ``check_did_not_finish``. A
+copy that finishes after its record was refused is kept on the record and
+recorded as ``copy_unattached``.
 
 Every staff action, inspection link, link issued after release, expiry,
-re-queue and copy failure is a row in sharing_export_actions. Every state
+re-queue, copy failure, unattached copy and unfinished check is a row in
+sharing_export_actions. Every state
 change is one log line with event ``model_export_release`` (transition,
 export id, project number).
 """
@@ -77,6 +83,9 @@ DENIED = ExportDecision.DENIED.value
 EXPIRED = ExportDecision.EXPIRED.value
 REFUSED = ExportDecision.REFUSED.value
 COPY_NOT_COMPLETED = "copy_not_completed"
+CHECK_DID_NOT_FINISH = "check_did_not_finish"
+EXPIRED_UNREVIEWED = "unreviewed"
+EXPIRED_LINK_WINDOW = "link_window"
 EVENT = "model_export_release"
 SYSTEM = "system"
 HISTORY_DAYS = 30
@@ -102,7 +111,7 @@ def _uuid(export_id) -> uuid.UUID:
         raise NotFoundError("The export request does not exist.")
 
 
-def emit(transition: str, export_id, project_number: Optional[str]):
+def emit(transition: str, export_id, project_number: Optional[str], **extra):
     export.export_log.info(
         json.dumps(
             {
@@ -110,6 +119,7 @@ def emit(transition: str, export_id, project_number: Optional[str]):
                 "transition": transition,
                 "export_id": str(export_id),
                 "project_number": project_number,
+                **extra,
             }
         )
     )
@@ -130,34 +140,11 @@ def records_available(function):
     return wrapper
 
 
-def _setting(name: str, default: int) -> int:
-    """A whole-number setting for the background tasks, which read only what
-    they need (the default when unset or not a positive number)."""
-    try:
-        value = int(environ.get(name, "").strip() or default)
-    except ValueError:
-        return default
-    return value if value > 0 else default
-
-
-def _hold_seconds() -> int:
-    return _setting(
-        "MODEL_EXPORT_RELEASE_HOLD_SECONDS", export_config.DEFAULT_RELEASE_HOLD_SECONDS
-    )
-
-
-def _link_window_seconds() -> int:
-    return _setting(
-        "MODEL_EXPORT_RELEASED_LINK_WINDOW_SECONDS",
-        export_config.DEFAULT_RELEASED_LINK_WINDOW_SECONDS,
-    )
-
-
-def _copy_allowance_seconds() -> int:
-    return _setting(
-        "MODEL_EXPORT_HELD_COPY_ALLOWANCE_SECONDS",
-        export_config.DEFAULT_HELD_COPY_ALLOWANCE_SECONDS,
-    )
+# The background tasks read only the settings they need, through the same
+# functions as the web tier (an invalid value raises ConfigurationError).
+_hold_seconds = export_config.release_hold_seconds
+_link_window_seconds = export_config.released_link_window_seconds
+_copy_allowance_seconds = export_config.held_copy_allowance_seconds
 
 
 # --------------------------------------------------------------------------
@@ -191,6 +178,11 @@ def requester_view(row) -> dict:
     if row.decision == DENIED:
         view["deny_reason"] = row.deny_reason
         view["deny_note"] = row.deny_note
+    if row.decision == EXPIRED:
+        # Released records keep reviewed_at when their link window ends.
+        view["expired_reason"] = (
+            EXPIRED_LINK_WINDOW if row.reviewed_at is not None else EXPIRED_UNREVIEWED
+        )
     if row.decision == REFUSED:
         view["error"] = row.reason
     return view
@@ -201,7 +193,7 @@ def _history(session, user_email: str) -> dict:
     counts = dict(
         session.query(models.ExportRecord.decision, func.count(models.ExportRecord.id))
         .filter(
-            func.lower(models.ExportRecord.user_email) == (user_email or "").lower(),
+            export.user_filter(user_email),
             models.ExportRecord.created_at >= since,
         )
         .group_by(models.ExportRecord.decision)
@@ -239,6 +231,11 @@ def _actions(session, export_id) -> list:
     ]
 
 
+def _entered(row) -> datetime:
+    """When the record entered its current state."""
+    return row.state_changed_at or row.created_at
+
+
 def staff_view(session, row) -> dict:
     view = requester_view(row)
     view.update(
@@ -258,6 +255,7 @@ def staff_view(session, row) -> dict:
             "history": _history(session, row.user_email),
             "reviewed_by": row.reviewed_by,
             "review_note": row.review_note,
+            "state_changed_at": _iso(_entered(row)),
             "actions": _actions(session, row.id),
         }
     )
@@ -286,7 +284,7 @@ def matching_request(session, record, cfg):
     return (
         session.query(models.ExportRecord)
         .filter(
-            func.lower(models.ExportRecord.user_email) == record.user_email.lower(),
+            export.user_filter(record.user_email),
             models.ExportRecord.bucket_name == record.bucket_name,
             models.ExportRecord.object_name == record.object_name,
             models.ExportRecord.object_generation == record.object_generation,
@@ -410,7 +408,12 @@ def _copy_failed(record, reason: str, detail: str) -> str:
     done = _transition(
         record.export_id,
         (PENDING,),
-        {"decision": REFUSED, "reason": reason, "detail": detail[:500]},
+        {
+            "decision": REFUSED,
+            "reason": reason,
+            "detail": detail[:500],
+            "state_changed_at": _now(),
+        },
         {
             "action": ExportAction.COPY_FAILED.value,
             "actor": SYSTEM,
@@ -482,19 +485,58 @@ def complete_copy(export_id) -> str:
             "export_generation": copy.generation,
             "decision": PENDING_RELEASE,
             "hold_expires_at": _now() + timedelta(seconds=_hold_seconds()),
+            "state_changed_at": _now(),
         },
     )
     if not held:
+        _keep_unattached_copy(record, copy)
         return "moved"
     emit("requested", record.export_id, record.project_number)
     return PENDING_RELEASE
 
 
+def _keep_unattached_copy(record, copy):
+    """The record moved on (for example refused copy_not_completed) while its
+    copy was being made: the finished copy is named on the record when the
+    record names none (so the copy deletion below finds it), and recorded as
+    ``copy_unattached`` with the object name."""
+    with app.database_session() as session:
+        with session.begin():
+            row = session.get(
+                models.ExportRecord, record.export_id, with_for_update=True
+            )
+            if row is None or (
+                row.export_object == copy.name
+                and row.export_generation == copy.generation
+            ):
+                return
+            if row.export_object is None:
+                row.export_bucket = record.export_bucket
+                row.export_object = copy.name
+                row.export_generation = copy.generation
+            session.add(
+                models.ExportActionRecord(
+                    export_id=row.id,
+                    action=ExportAction.COPY_UNATTACHED.value,
+                    actor=SYSTEM,
+                    note=copy.name,
+                )
+            )
+    emit(
+        "copy_unattached",
+        record.export_id,
+        record.project_number,
+        object_name=copy.name,
+        object_generation=copy.generation,
+    )
+
+
 @records_available
 def sweep_stale_copies() -> int:
     """Checking records whose copy has not finished within the copy
-    allowance: queue the copy once more, then refuse copy_not_completed.
-    (A copy that never finished leaves no object behind.)"""
+    allowance: queue the copy once more, then refuse copy_not_completed. A
+    copy interrupted mid-way leaves no object; one that finishes after the
+    refusal is kept on the record (``copy_unattached``)."""
     allowance = timedelta(seconds=_copy_allowance_seconds())
     now = _now()
     with app.database_session() as session:
@@ -503,7 +545,6 @@ def sweep_stale_copies() -> int:
             .filter(
                 models.ExportRecord.decision == PENDING,
                 models.ExportRecord.content_check.isnot(None),
-                models.ExportRecord.check_summary.isnot(None),
                 models.ExportRecord.created_at <= now - allowance,
             )
             .limit(LIST_LIMIT)
@@ -546,6 +587,46 @@ def sweep_stale_copies() -> int:
     return handled
 
 
+@records_available
+def sweep_unfinished_checks() -> int:
+    """Pending records without a check result older than
+    export_config.unfinished_check_seconds(): their request ended during the
+    check. Refused check_did_not_finish (not counted in either budget)."""
+    before = _now() - timedelta(seconds=export_config.unfinished_check_seconds())
+    with app.database_session() as session:
+        rows = (
+            session.query(models.ExportRecord.id, models.ExportRecord.project_number)
+            .filter(
+                models.ExportRecord.decision == PENDING,
+                models.ExportRecord.content_check.is_(None),
+                models.ExportRecord.created_at <= before,
+            )
+            .limit(LIST_LIMIT)
+            .all()
+        )
+    closed = 0
+    for record_id, project_number in rows:
+        done = _transition(
+            record_id,
+            (PENDING,),
+            {
+                "decision": REFUSED,
+                "reason": CHECK_DID_NOT_FINISH,
+                "detail": "check not finished",
+                "state_changed_at": _now(),
+            },
+            {
+                "action": ExportAction.CHECK_NOT_FINISHED.value,
+                "actor": SYSTEM,
+                "note": CHECK_DID_NOT_FINISH,
+            },
+        )
+        if done:
+            emit("check_not_finished", record_id, project_number)
+            closed += 1
+    return closed
+
+
 def expire_holds(export_id=None, user_email=None) -> int:
     """Expire held requests past their hold deadline (``hold_expired``) and
     released requests past their link window (``link_window_expired``):
@@ -567,7 +648,7 @@ def expire_holds(export_id=None, user_email=None) -> int:
     if export_id is not None:
         scope.append(models.ExportRecord.id == _uuid(export_id))
     if user_email is not None:
-        scope.append(func.lower(models.ExportRecord.user_email) == user_email.lower())
+        scope.append(export.user_filter(user_email))
     try:
         with app.database_session() as session:
             ids = [
@@ -604,6 +685,7 @@ def expire_holds(export_id=None, user_email=None) -> int:
                 else:
                     continue
                 row.decision = EXPIRED
+                row.state_changed_at = now
                 session.add(
                     models.ExportActionRecord(
                         export_id=row.id, action=action.value, actor=SYSTEM
@@ -618,10 +700,12 @@ def expire_holds(export_id=None, user_email=None) -> int:
 @records_available
 def delete_unreleased_copies() -> int:
     """With MODEL_EXPORT_UNRELEASED_COPY_DAYS set, delete the audit copies of
-    denied and expired requests that many days after the decision. This
-    needs delete permission on the export bucket and no retention policy
-    keeping the objects; a refused delete is recorded once per copy
-    (``delete_copy_refused``) and not tried again. 0 keeps them."""
+    denied and expired requests that many days after the decision, and the
+    copies named on refused records (for example ``copy_unattached``) that
+    many days after the refusal. This needs delete permission on the export
+    bucket and no retention policy keeping the objects; a refused delete is
+    recorded once per copy (``delete_copy_refused``) and not tried again. 0
+    keeps them."""
     try:
         cfg = export._load_config()
     except ExportUnavailableError:
@@ -656,6 +740,10 @@ def delete_unreleased_copies() -> int:
                             models.ExportRecord.hold_expires_at <= before,
                             models.ExportRecord.reviewed_at <= before,
                         ),
+                    ),
+                    and_(
+                        models.ExportRecord.decision == REFUSED,
+                        _entered_column() <= before,
                     ),
                 ),
                 models.ExportRecord.export_object.isnot(None),
@@ -708,7 +796,7 @@ def list_requests(user_email: str) -> list:
         rows = (
             session.query(models.ExportRecord)
             .filter(
-                func.lower(models.ExportRecord.user_email) == user_email.lower(),
+                export.user_filter(user_email),
                 models.ExportRecord.created_at >= since,
             )
             .order_by(models.ExportRecord.created_at.desc())
@@ -828,8 +916,14 @@ def require_staff(staff_email: Optional[str], cfg) -> str:
     return staff
 
 
+def _entered_column():
+    return func.coalesce(
+        models.ExportRecord.state_changed_at, models.ExportRecord.created_at
+    )
+
+
 def _encode_cursor(row) -> str:
-    raw = f"{export._aware(row.created_at).isoformat()}|{row.id}"
+    raw = f"{export._aware(_entered(row)).isoformat()}|{row.id}"
     return base64.urlsafe_b64encode(raw.encode()).decode()
 
 
@@ -850,9 +944,11 @@ def staff_list(
     limit: int = 50,
     cursor: Optional[str] = None,
 ) -> dict:
-    """Requests in one state, oldest first, ``limit`` at a time (at most
-    200); ``total`` counts every request in that state and ``next_cursor``
-    continues the list."""
+    """Requests in one state, ``limit`` at a time (at most 200), ordered by
+    when each entered the state (for ``pending_release``: when its copy was
+    in place), oldest first; ``total`` counts every request in that state and
+    ``next_cursor`` continues the list. A cursor that does not decode is 404
+    ``not_found``."""
     cfg = _enabled_config()
     require_staff(staff_email, cfg)
     expire_holds()
@@ -865,22 +961,16 @@ def staff_list(
         )
         total = base.count()
         query = base
+        entered = _entered_column()
         if cursor:
             moment, record_id = _decode_cursor(cursor)
             query = query.filter(
                 or_(
-                    models.ExportRecord.created_at > moment,
-                    and_(
-                        models.ExportRecord.created_at == moment,
-                        models.ExportRecord.id > record_id,
-                    ),
+                    entered > moment,
+                    and_(entered == moment, models.ExportRecord.id > record_id),
                 )
             )
-        rows = (
-            query.order_by(models.ExportRecord.created_at, models.ExportRecord.id)
-            .limit(limit + 1)
-            .all()
-        )
+        rows = query.order_by(entered, models.ExportRecord.id).limit(limit + 1).all()
         more = len(rows) > limit
         rows = rows[:limit]
         return {
@@ -924,6 +1014,7 @@ def _review(staff_email: str, export_id: str, decision: str, **fields) -> dict:
                 raise SelfReleaseError
             row.decision = decision
             row.reviewed_at = now
+            row.state_changed_at = now
             row.reviewed_by = staff
             row.review_note = fields.get("note")
             if decision == DENIED:

@@ -30,7 +30,10 @@ class ExportRecord(Base):
     a held request becomes ``released``, ``denied`` or ``expired``.
     ``reissued`` is a new link for a copy already made. Pending, allowed,
     pending_release and released rows count towards the volume limits;
-    refused rows towards the refusal budget."""
+    refused rows towards the refusal budget. ``user_key`` is the requester's
+    identity key (identities.identity_key), the column every per-user lookup
+    filters on; ``state_changed_at`` is when the record entered its current
+    ``decision``."""
 
     __local_tablename__ = "export_records"
 
@@ -75,6 +78,10 @@ class ExportRecord(Base):
     deny_reason: Mapped[Optional[str]] = mapped_column(String(), nullable=True)
     review_note: Mapped[Optional[str]] = mapped_column(String(), nullable=True)
     deny_note: Mapped[Optional[str]] = mapped_column(String(), nullable=True)
+    user_key: Mapped[Optional[str]] = mapped_column(String(), nullable=True, index=True)
+    state_changed_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
 
 class ExportActionRecord(Base):

@@ -438,17 +438,22 @@ def export_datasets_total_usage_time():
 @shared_task
 def expire_held_exports():
     """Mark export requests held for staff release past their hold deadline
-    as expired, released requests past their link window as expired, queue
-    stalled copies once more (then refuse them), and delete the audit copies
-    of denied and expired requests when MODEL_EXPORT_UNRELEASED_COPY_DAYS is
-    set."""
+    as expired, released requests past their link window as expired, refuse
+    requests whose check never finished, queue stalled copies once more (then
+    refuse them), and delete the audit copies of denied, expired and refused
+    requests when MODEL_EXPORT_UNRELEASED_COPY_DAYS is set."""
     from research_environment_api.modules.sharing_management import export_release
 
     if not os.environ.get("MODEL_EXPORT_BUCKET", "").strip():
         # Export is not configured here: nothing is read or written.
         return None
     results = []
-    for name in ("expire_holds", "sweep_stale_copies", "delete_unreleased_copies"):
+    for name in (
+        "expire_holds",
+        "sweep_unfinished_checks",
+        "sweep_stale_copies",
+        "delete_unreleased_copies",
+    ):
         try:
             results.append(getattr(export_release, name)())
         except Exception as error:

@@ -65,3 +65,5 @@ class ExportAction(StrEnum):
     COPY_FAILED = "copy_failed"
     DELETE_COPY = "delete_copy"
     DELETE_COPY_REFUSED = "delete_copy_refused"
+    COPY_UNATTACHED = "copy_unattached"
+    CHECK_NOT_FINISHED = "check_not_finished"

@@ -1,7 +1,9 @@
 """add export release review
 
-Review columns on sharing_export_records (requests held for staff release)
-and sharing_export_actions (staff actions, links issued after release,
+Review columns on sharing_export_records (requests held for staff release),
+the requester's identity key (user_key, indexed: every per-user lookup) and
+the time a record entered its state (state_changed_at), and
+sharing_export_actions (staff actions, links issued after release,
 expiries).
 
 Revision ID: 4d2b8e1c7a90
@@ -28,6 +30,8 @@ COLUMNS = (
     ("deny_reason", sa.String()),
     ("review_note", sa.String()),
     ("deny_note", sa.String()),
+    ("user_key", sa.String()),
+    ("state_changed_at", sa.DateTime(timezone=True)),
 )
 
 
@@ -40,6 +44,11 @@ def upgrade():
         "ix_sharing_export_records_decision",
         "sharing_export_records",
         ["decision"],
+    )
+    op.create_index(
+        "ix_sharing_export_records_user_key",
+        "sharing_export_records",
+        ["user_key"],
     )
     op.create_table(
         "sharing_export_actions",
@@ -68,6 +77,9 @@ def downgrade():
         "ix_sharing_export_actions_export_id", table_name="sharing_export_actions"
     )
     op.drop_table("sharing_export_actions")
+    op.drop_index(
+        "ix_sharing_export_records_user_key", table_name="sharing_export_records"
+    )
     op.drop_index(
         "ix_sharing_export_records_decision", table_name="sharing_export_records"
     )
