@@ -121,7 +121,7 @@ class ExportSettings(Schema):
     allowed_extensions = fields.List(fields.Str(), required=True)
     max_bytes = fields.Int(required=True)
     link_expiry_seconds = fields.Int(required=True)
-    release_mode = fields.Str()
+    release_mode = fields.Str(allow_none=True)
 
 
 class ExportRequestView(Schema):
@@ -140,6 +140,7 @@ class ExportRequestView(Schema):
     reviewed_at = fields.Str(allow_none=True)
     link_window_ends_at = fields.Str(allow_none=True)
     deny_reason = fields.Str(allow_none=True)
+    deny_note = fields.Str(allow_none=True)
     error = fields.Str(allow_none=True)
 
 
@@ -176,6 +177,8 @@ class ExportReviewView(ExportRequestView):
 
 class ExportReviewList(Schema):
     exports = fields.List(fields.Nested(ExportReviewView), required=True)
+    total = fields.Int(required=True)
+    next_cursor = fields.Str(allow_none=True)
 
 
 class ExportReviewRequest(Schema):
@@ -187,6 +190,9 @@ class ExportReviewRequest(Schema):
 
 class ExportDenyRequest(ExportReviewRequest):
     deny_reason = fields.Str(required=True)
+    requester_note = fields.Str(
+        load_default=None, allow_none=True, validate=validate.Length(max=2000)
+    )
 
 
 class ExportInspectRequest(Schema):

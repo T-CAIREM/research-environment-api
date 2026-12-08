@@ -206,9 +206,10 @@ def export_shared_bucket_object():
 
     result = export.export_object(export_entity)
 
-    if result.get("state") == "pending_release":
+    state = result.get("state")
+    if state in ("checking", "pending_release"):
         return schemas.ExportRequestView().dump(result), 202
-    if result.get("state") == "released":
+    if state == "released":
         return schemas.ExportRequestView().dump(result), 200
     return schemas.ExportSharedBucketObjectResponse().dump(result), 200
 
@@ -487,10 +488,13 @@ def list_export_reviews():
         limit = int(request.args.get("limit") or 50)
     except ValueError:
         limit = 50
-    exports = export_release.staff_list(
-        request.args.get("staff_email"), request.args.get("state"), limit
+    result = export_release.staff_list(
+        request.args.get("staff_email"),
+        request.args.get("state"),
+        limit,
+        request.args.get("cursor"),
     )
-    return schemas.ExportReviewList().dump({"exports": exports}), 200
+    return schemas.ExportReviewList().dump(result), 200
 
 
 @sharing_management_bp.get("/export/review/<export_id>")
@@ -560,7 +564,11 @@ def deny_export(export_id: str):
     """
     body = _staff_body(schemas.ExportDenyRequest())
     view = export_release.deny(
-        body["staff_email"], export_id, body["deny_reason"], body.get("note")
+        body["staff_email"],
+        export_id,
+        body["deny_reason"],
+        body.get("note"),
+        body.get("requester_note"),
     )
     return schemas.ExportReviewView().dump(view), 200
 
