@@ -2,10 +2,16 @@
 
 A workspace project belongs to a user when it is an ACTIVE project directly
 under the configured workspaces folder (WORKBENCHES_PARENT_PROJECT_ID) whose
-``cloud_identity_username`` label is the user's cloud-identity username: the
-same rule the workspace listing uses. A shared workspace (sharing project)
-belongs to a user when it is an ACTIVE project directly under the configured
-sharing folder, labelled ``type=data-sharing``, with the same owner label.
+``cloud_identity_username`` label is the user's cloud-identity username, AND
+the API's own record of workspace creation (the workspace-creation workflow
+row) names the user as the one who created it. A shared workspace (sharing
+project) belongs to a user under the same rule, directly under the configured
+sharing folder, labelled ``type=data-sharing``, with a shared-workspace
+creation record. Workspace creation grants the owner no project-level role
+that exists for every workspace, so the creation record is the second source.
+
+WORKSPACE_OWNER_RECORD_MODE: ``enforce`` (default) requires the record;
+``log`` logs a missing record and decides on the label.
 
 Every route that acts on a project for a user calls one of the ``require_*``
 functions first. The project is read from Resource Manager on each call; a
@@ -18,6 +24,7 @@ Refusals carry a stable code:
 - 503 ``ownership_check_unavailable``: the lookup failed; retry later.
 """
 
+from os import environ
 from typing import Optional
 
 from google.api_core import exceptions as google_exceptions
@@ -92,7 +99,33 @@ def _get_project(project_id: str):
         raise OwnershipCheckUnavailableError
 
 
-def _require(project_id: str, user_email: str, folder_id, label=None):
+def _creation_recorded(project_id: str, user_email: str, build_type) -> bool:
+    """True if the API recorded ``user_email`` creating this project."""
+    from research_environment_api.modules.monitoring_management.models import (
+        WorkbenchActivity,
+    )
+
+    try:
+        with app.database_session() as session:
+            invokers = [
+                row[0]
+                for row in session.query(WorkbenchActivity.invoker_email).filter(
+                    WorkbenchActivity.workspace_id == project_id,
+                    WorkbenchActivity.build_type == build_type,
+                )
+            ]
+    except Exception as error:
+        logger.warning("Workspace record lookup failed: %s", type(error).__name__)
+        raise OwnershipCheckUnavailableError
+    return any((invoker or "").lower() == user_email.lower() for invoker in invokers)
+
+
+def _record_mode() -> str:
+    mode = (environ.get("WORKSPACE_OWNER_RECORD_MODE") or "enforce").strip().lower()
+    return "log" if mode == "log" else "enforce"
+
+
+def _require(project_id: str, user_email: str, folder_id, build_type, label=None):
     project = _get_project(project_id)
     if (
         project is None
@@ -105,12 +138,25 @@ def _require(project_id: str, user_email: str, folder_id, label=None):
         raise WorkspaceNotFoundError
     if not user_email or labels.get(OWNER_LABEL) != username_of(user_email):
         raise NotWorkspaceOwnerError
+    if not _creation_recorded(project_id, user_email, build_type):
+        if _record_mode() == "enforce":
+            raise NotWorkspaceOwnerError
+        logger.warning(
+            "Workspace %s: no creation record for the labelled owner", project_id
+        )
     return project
 
 
 def require_workspace_owner(project_id: str, user_email: str):
     """Return the workspace project if ``user_email`` owns it, else raise."""
-    return _require(project_id, user_email, app.config.workbenches_parent_project_id)
+    from research_environment_api.background.enums import BuildType
+
+    return _require(
+        project_id,
+        user_email,
+        app.config.workbenches_parent_project_id,
+        BuildType.WORKSPACE_CREATION,
+    )
 
 
 def require_any_workspace_owner(project_id: str, user_email: str):
@@ -124,10 +170,13 @@ def require_any_workspace_owner(project_id: str, user_email: str):
 
 def require_shared_workspace_owner(project_id: str, user_email: str):
     """Return the sharing project if ``user_email`` owns it, else raise."""
+    from research_environment_api.background.enums import BuildType
+
     return _require(
         project_id,
         user_email,
         app.config.sharing_folder_id,
+        BuildType.SHARED_WORKSPACE_CREATION,
         label=SHARING_PROJECT_LABEL,
     )
 

@@ -8,6 +8,8 @@ from google.api_core import exceptions as google_exceptions
 
 from research_environment_api.modules.workspace_management import ownership
 
+RECORD_LOOKUP = ownership._creation_recorded
+
 WORKSPACES_FOLDER = "111"
 SHARING_FOLDER = "222"
 OWNER = "owner@example.org"
@@ -55,6 +57,21 @@ def projects(mock_config):
     mock_config.workbenches_parent_project_id = WORKSPACES_FOLDER
     mock_config.sharing_folder_id = SHARING_FOLDER
     return known
+
+
+@pytest.fixture(autouse=True)
+def creation_records(mocker):
+    """project id -> email recorded as its creator by the API."""
+    records = {"ws-owner-1": OWNER, "share-owner-1": OWNER}
+    mocker.patch.object(
+        ownership,
+        "_creation_recorded",
+        side_effect=lambda project_id, email, build_type: records.get(
+            project_id, ""
+        ).lower()
+        == email.lower(),
+    )
+    return records
 
 
 # --------------------------------------------------------------------------
@@ -654,3 +671,40 @@ class TestCollaboratorRoutes:
             ).status_code
             == 404
         )
+
+
+class TestCreationRecord:
+    """The owner label alone is not enough: the API's creation record must
+    name the same user."""
+
+    def test_label_without_record_is_refused(self, projects, creation_records):
+        creation_records["ws-owner-1"] = OTHER
+        with pytest.raises(ownership.NotWorkspaceOwnerError):
+            ownership.require_workspace_owner("ws-owner-1", OWNER)
+
+    def test_log_mode_decides_on_the_label(
+        self, projects, creation_records, monkeypatch
+    ):
+        creation_records.pop("ws-owner-1")
+        monkeypatch.setenv("WORKSPACE_OWNER_RECORD_MODE", "log")
+        assert ownership.require_workspace_owner("ws-owner-1", OWNER)
+
+
+def test_creation_record_lookup(mock_db_session):
+    from research_environment_api.background.enums import BuildType
+
+    query = mock_db_session.query.return_value
+    query.filter.return_value = [(OWNER.upper(),), ("someone@example.org",)]
+    assert RECORD_LOOKUP("p", OWNER, BuildType.WORKSPACE_CREATION) is True
+    query.filter.return_value = [("someone@example.org",)]
+    assert RECORD_LOOKUP("p", OWNER, BuildType.WORKSPACE_CREATION) is False
+
+
+def test_record_lookup_failure_is_503(mocker, mock_config):
+    from research_environment_api.background.enums import BuildType
+
+    mocker.patch.object(
+        ownership.app, "database_session", side_effect=RuntimeError("db")
+    )
+    with pytest.raises(ownership.OwnershipCheckUnavailableError):
+        RECORD_LOOKUP("p", OWNER, BuildType.WORKSPACE_CREATION)
