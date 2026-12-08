@@ -4,43 +4,46 @@
 Run by an operator with their own Google credentials (Application Default
 Credentials). Dry-run by default: it only reads and prints the plan. With
 --apply it writes each bucket's policy once, guarded by the policy etag, so a
-concurrent change makes the write fail instead of being overwritten.
+concurrent change makes the write fail instead of being overwritten. --apply
+reads the sharing table from the database and re-reads each bucket's rows
+after reading that bucket's policy.
 
-What it finds, per platform shared bucket under the sharing folder:
+What it reports, per platform shared bucket under the sharing folder:
 
-  revoked_share        a user holds a sharee role but their share is revoked
-                       in the sharing table (revoke left the grant behind)
-  no_share_record      a user holds a sharee role and the sharing table has no
-                       row for them on this bucket (reported; removed only with
-                       --include-unrecorded)
-  legacy_admin_sharee  an active read-write sharee holds storage.admin (can
-                       change the bucket's IAM); with --migrate-legacy-admins
-                       the grant becomes storage.objectAdmin
-  deleted_service_account
-                       a binding for a service account that was deleted
-  missing_service_account
-                       a binding for a service account that no longer exists
-  idle_service_account (with --check-instances) a workbench service account
-                       that no VM in its project runs as; reported, removed
-                       only with --prune-idle-service-accounts
-  owner_binding_missing / owner_label_missing
-                       ownership label and bindings disagree; reported only
+  revoked_share        a user holds a sharee role and their share of the bucket
+                       is revoked; the role is removed
+  no_share_record      a user holds a sharee role and has no share of the
+                       bucket; removed only with --include-unrecorded
+  legacy_admin_sharee  an active read-write sharee holds storage.admin; with
+                       --migrate-legacy-admins it becomes storage.objectAdmin
+  deleted_service_account / missing_service_account
+                       a binding for a service account that no longer exists;
+                       removed
+  idle_service_account (with --check-instances) a service account that no VM
+                       in its project runs as; removed only with
+                       --prune-idle-service-accounts
+  self_share_row       a share row whose sharer is also the sharee; reported
+  owner_label_missing / owner_binding_missing
+                       the owner cannot be determined (no label, or not exactly
+                       one labelled storage.admin holder without an active
+                       share); nothing on that bucket is changed
 
-The owner (storage.admin holder named by the bucket's owner label) is never
-changed. Project-level legacy roles are never changed.
+Users whose username matches the owner label are never changed, and neither
+are project-level roles. Share rows whose sharer is the sharee are ignored.
 
 Output: one JSON object per line (stdout or --output), then a summary on
 stderr.
 
 Sharing table input, one of:
-  --database-url URL   read the sharing table directly (read-only transaction)
-  --shares-json FILE   JSON list of {"bucket_name", "accessor_email", "state"}
+  --database-url URL   read the sharing table (read-only transactions)
+  --shares-json FILE   JSON list of {"bucket_name", "accessor_email",
+                       "sharer_email", "state"}; dry run only
 
 Examples:
   python scripts/sweep_shared_bucket_grants.py --sharing-folder 123 \\
       --shares-json shares.json --output plan.jsonl
   python scripts/sweep_shared_bucket_grants.py --sharing-folder 123 \\
-      --shares-json shares.json --apply --output applied.jsonl
+      --database-url URL --apply --output applied.jsonl
 """
 
 import argparse
@@ -87,34 +90,57 @@ class Output:
 # --------------------------------------------------------------------------
 
 
-def load_shares(args):
-    if args.shares_json:
-        with open(args.shares_json) as f:
-            rows = json.load(f)
-    else:
-        from sqlalchemy import create_engine, text
+def _index_rows(rows):
+    """(bucket, sharee) -> [(state, sharer)], emails lower-cased."""
+    shares = collections.defaultdict(list)
+    for row in rows:
+        sharee = row["accessor_email"].lower()
+        sharer = (row.get("sharer_email") or "").lower() or None
+        shares[(row["bucket_name"], sharee)].append((str(row["state"]).lower(), sharer))
+    return dict(shares)
 
-        engine = create_engine(args.database_url)
-        with engine.connect() as connection:
+
+SHARE_QUERY = (
+    "SELECT bucket_name, accessor_email, sharer_email, lower(state::text) AS state"
+    " FROM sharing_connections"
+)
+
+
+class ShareTable:
+    """The sharing table: a JSON snapshot, or the database, read in read-only
+    transactions. With a database, each bucket's rows are read again after
+    its policy is read, so the plan for that bucket is never older than the
+    policy it changes."""
+
+    def __init__(self, args):
+        self.engine = None
+        if args.shares_json:
+            with open(args.shares_json) as f:
+                self.snapshot = _index_rows(json.load(f))
+        else:
+            from sqlalchemy import create_engine
+
+            self.engine = create_engine(args.database_url)
+            self.snapshot = _index_rows(self._query(SHARE_QUERY, {}))
+
+    def _query(self, sql, params):
+        from sqlalchemy import text
+
+        with self.engine.connect() as connection:
             with connection.begin():
                 connection.execute(text("SET TRANSACTION READ ONLY"))
-                rows = [
-                    dict(row._mapping)
-                    for row in connection.execute(
-                        text(
-                            "SELECT bucket_name, accessor_email, lower(state::text) AS state"
-                            " FROM sharing_connections"
-                        )
-                    )
-                ]
-    shares = {}
-    for row in rows:
-        key = (row["bucket_name"], row["accessor_email"].lower())
-        state = str(row["state"]).lower()
-        # Any active row wins over revoked rows for the same pair.
-        if shares.get(key) != SHARED:
-            shares[key] = state
-    return shares
+                return [dict(r._mapping) for r in connection.execute(text(sql), params)]
+
+    def for_bucket(self, bucket_name):
+        if self.engine is None:
+            return {k: v for k, v in self.snapshot.items() if k[0] == bucket_name}
+        return _index_rows(
+            self._query(SHARE_QUERY + " WHERE bucket_name = :b", {"b": bucket_name})
+        )
+
+
+def load_shares(args):
+    return ShareTable(args).snapshot
 
 
 def sharing_projects(folder):
@@ -183,16 +209,43 @@ class ServiceAccounts:
 # --------------------------------------------------------------------------
 
 
+def _share_state(shares, bucket_name, email):
+    """'shared' when someone other than the user shared the bucket with them
+    and the share is active, 'revoked' when such shares exist but none is
+    active, None when there is none. Self-shares are ignored."""
+    email = email.lower()
+    rows = [
+        state
+        for state, sharer in shares.get((bucket_name, email), [])
+        if sharer != email
+    ]
+    if SHARED in rows:
+        return SHARED
+    return "revoked" if rows else None
+
+
 def plan_bucket(bucket, bindings, shares, accounts, args):
-    """Return (findings, changes). A change is (role, member, new_role|None)."""
+    """Return (findings, changes). A change is (role, member, new_role|None).
+
+    No change is planned on a bucket whose owner cannot be determined (label
+    missing, or not exactly one labelled storage.admin holder without an
+    active share), and never for a user whose username matches the owner
+    label."""
     findings, changes = [], []
     owner_name = (bucket.labels or {}).get(OWNER_LABEL)
     if not owner_name:
         findings.append({"kind": "owner_label_missing"})
         return findings, changes
 
-    def active_sharee(email):
-        return shares.get((bucket.name, email.lower())) == SHARED
+    for (bucket_name, sharee), rows in sorted(shares.items()):
+        if bucket_name == bucket.name and any(sharer == sharee for _, sharer in rows):
+            findings.append({"kind": "self_share_row", "member": f"user:{sharee}"})
+
+    def state(email):
+        return _share_state(shares, bucket.name, email)
+
+    def is_labelled(email):
+        return email.split("@")[0].lower() == owner_name.lower()
 
     admins = {
         m[5:]
@@ -202,22 +255,20 @@ def plan_bucket(bucket, bindings, shares, accounts, args):
         if m.startswith("user:")
     }
     owners = {
-        email
-        for email in admins
-        if email.split("@")[0] == owner_name and not active_sharee(email)
+        email for email in admins if is_labelled(email) and state(email) != SHARED
     }
-    if not owners:
-        findings.append({"kind": "owner_binding_missing"})
+    if len(owners) != 1:
+        findings.append({"kind": "owner_binding_missing", "candidates": len(owners)})
 
     for binding in bindings:
         role = binding["role"]
         for member in sorted(binding["members"]):
             if member.startswith("user:") and role in SHAREE_ROLES:
                 email = member[5:]
-                if email in owners:
+                if is_labelled(email):
                     continue
-                state = shares.get((bucket.name, email.lower()))
-                if state == SHARED:
+                share = state(email)
+                if share == SHARED:
                     if role == ADMIN:
                         finding = {
                             "kind": "legacy_admin_sharee",
@@ -229,7 +280,7 @@ def plan_bucket(bucket, bindings, shares, accounts, args):
                             finding["action"] = "migrate"
                         findings.append(finding)
                     continue
-                kind = "revoked_share" if state else "no_share_record"
+                kind = "revoked_share" if share else "no_share_record"
                 finding = {"kind": kind, "member": member, "role": role}
                 if kind == "revoked_share" or args.include_unrecorded:
                     changes.append((role, member, None))
@@ -272,6 +323,11 @@ def plan_bucket(bucket, bindings, shares, accounts, args):
                             changes.append((role, member, None))
                             finding["action"] = "remove"
                         findings.append(finding)
+    if len(owners) != 1:
+        for finding in findings:
+            if finding.pop("action", None):
+                finding["blocked"] = "ownership_disagreement"
+        changes = []
     return findings, changes
 
 
@@ -296,6 +352,40 @@ def apply_changes(bucket, policy, changes):
     if changed:
         bucket.set_iam_policy(policy)  # carries the etag read above
     return changed
+
+
+def process_bucket(bucket, project_id, table, accounts, args, out):
+    from google.api_core import exceptions
+
+    mode = "apply" if args.apply else "dry_run"
+    policy = bucket.get_iam_policy(requested_policy_version=3)
+    bindings = list(policy.bindings)
+    # Share rows are read after the policy: a share granted before the policy
+    # read is seen; one granted after it changes the policy and its etag, so
+    # the guarded write below fails.
+    shares = table.for_bucket(bucket.name)
+    findings, changes = plan_bucket(bucket, bindings, shares, accounts, args)
+    for finding in findings:
+        out.emit(bucket=bucket.name, project=project_id, mode=mode, **finding)
+    if not (args.apply and changes):
+        return
+    try:
+        changed = apply_changes(bucket, policy, changes)
+        out.emit(kind="bucket_written", bucket=bucket.name, changed=changed, mode=mode)
+    except exceptions.PreconditionFailed:
+        out.emit(
+            kind="bucket_skipped",
+            bucket=bucket.name,
+            reason="policy changed concurrently",
+            mode=mode,
+        )
+    except exceptions.GoogleAPIError as error:
+        out.emit(
+            kind="bucket_failed",
+            bucket=bucket.name,
+            reason=type(error).__name__,
+            mode=mode,
+        )
 
 
 def main(argv=None):
@@ -324,8 +414,11 @@ def main(argv=None):
     from google.api_core import exceptions
     from google.cloud import storage
 
+    if args.apply and not args.database_url:
+        parser.error("--apply needs --database-url (share rows are re-read per bucket)")
+
     out = Output(args.output)
-    shares = load_shares(args)
+    table = ShareTable(args)
     accounts = ServiceAccounts(args.check_instances)
     # Storage calls go to buckets inside a service perimeter. A quota project
     # outside the perimeter (often set on user credentials) makes them fail,
@@ -337,42 +430,13 @@ def main(argv=None):
         credentials = credentials.with_quota_project(None)
     storage_client = storage.Client(credentials=credentials, project="_")
     mode = "apply" if args.apply else "dry_run"
-    out.emit(kind="start", mode=mode, share_rows=len(shares))
+    out.emit(kind="start", mode=mode, share_pairs=len(table.snapshot))
 
     for project in sharing_projects(args.sharing_folder):
         for bucket in storage_client.list_buckets(project=project.project_id):
             if args.bucket and bucket.name not in args.bucket:
                 continue
-            policy = bucket.get_iam_policy(requested_policy_version=3)
-            bindings = list(policy.bindings)
-            findings, changes = plan_bucket(bucket, bindings, shares, accounts, args)
-            for finding in findings:
-                out.emit(
-                    bucket=bucket.name, project=project.project_id, mode=mode, **finding
-                )
-            if args.apply and changes:
-                try:
-                    changed = apply_changes(bucket, policy, changes)
-                    out.emit(
-                        kind="bucket_written",
-                        bucket=bucket.name,
-                        changed=changed,
-                        mode=mode,
-                    )
-                except exceptions.PreconditionFailed:
-                    out.emit(
-                        kind="bucket_skipped",
-                        bucket=bucket.name,
-                        reason="policy changed concurrently",
-                        mode=mode,
-                    )
-                except exceptions.GoogleAPIError as error:
-                    out.emit(
-                        kind="bucket_failed",
-                        bucket=bucket.name,
-                        reason=type(error).__name__,
-                        mode=mode,
-                    )
+            process_bucket(bucket, project.project_id, table, accounts, args, out)
 
     summary = {
         f"{kind}{'/' + action if action else ''}": n

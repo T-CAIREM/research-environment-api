@@ -48,6 +48,7 @@ class Accounts:
 
 def args(**overrides):
     values = dict(
+        apply=False,
         include_unrecorded=False,
         migrate_legacy_admins=False,
         check_instances=False,
@@ -57,8 +58,12 @@ def args(**overrides):
     return SimpleNamespace(**values)
 
 
-def shares_for(bucket, **states):
-    return {(bucket.name, email): state for email, state in states.items()}
+def shares_for(bucket, sharer=OWNER, **states):
+    """Rows shared by ``sharer`` (the owner by default)."""
+    return {
+        (bucket.name, email.lower()): [(state, sharer.lower())]
+        for email, state in states.items()
+    }
 
 
 @pytest.fixture
@@ -177,14 +182,18 @@ def test_apply_without_changes_does_not_write(sweep, bucket):
     assert bucket.set_policies == []
 
 
-def test_shares_json_active_row_wins(sweep, tmp_path):
+def test_shares_json_rows_are_indexed(sweep, tmp_path):
     path = tmp_path / "shares.json"
     path.write_text(
-        '[{"bucket_name": "b", "accessor_email": "A@x.org", "state": "SHARED"},'
+        '[{"bucket_name": "b", "accessor_email": "A@x.org", "sharer_email": "o@x.org",'
+        ' "state": "SHARED"},'
         ' {"bucket_name": "b", "accessor_email": "a@x.org", "state": "REVOKED"}]'
     )
-    shares = sweep.load_shares(SimpleNamespace(shares_json=str(path)))
-    assert shares == {("b", "a@x.org"): "shared"}
+    table = sweep.ShareTable(SimpleNamespace(shares_json=str(path)))
+    assert table.for_bucket("b") == {
+        ("b", "a@x.org"): [("shared", "o@x.org"), ("revoked", None)]
+    }
+    assert table.for_bucket("other") == {}
 
 
 def test_owner_with_a_revoked_self_share_stays_owner(sweep, bucket):
@@ -207,4 +216,90 @@ def test_active_sharee_named_by_the_label_is_not_owner(sweep, bucket):
         bucket, bucket.bindings, shares, Accounts(), args()
     )
     assert ("owner_binding_missing", None, None) in kinds(findings)
-    assert ("legacy_admin_sharee", f"user:{LEGACY_RW_SHAREE}", None) in kinds(findings)
+    assert changes == []
+
+
+# --------------------------------------------------------------------------
+# Ownership is never changed by the sweep
+# --------------------------------------------------------------------------
+
+
+def test_owner_with_an_active_self_share_is_not_migrated(sweep):
+    bucket = FakeBucket(bindings=[{"role": ADMIN, "members": {f"user:{OWNER}"}}])
+    shares = shares_for(bucket, sharer=OWNER, **{OWNER: "shared"})
+    findings, changes = sweep.plan_bucket(
+        bucket, bucket.bindings, shares, Accounts(), args(migrate_legacy_admins=True)
+    )
+    assert changes == []
+    assert ("self_share_row", f"user:{OWNER}", None) in kinds(findings)
+    assert ("owner_binding_missing", None, None) not in kinds(findings)
+
+
+def test_label_mismatch_changes_nothing(sweep):
+    bucket = FakeBucket(
+        labels={"cloud_identity_username": "renamed"},
+        bindings=[
+            {"role": ADMIN, "members": {f"user:{OWNER}"}},
+            {"role": VIEWER, "members": {f"user:{RO_SHAREE}"}},
+        ],
+    )
+    shares = shares_for(bucket, **{RO_SHAREE: "revoked"})
+    findings, changes = sweep.plan_bucket(
+        bucket, bucket.bindings, shares, Accounts(), args(include_unrecorded=True)
+    )
+    assert changes == []
+    found = {f["kind"]: f for f in findings}
+    assert "owner_binding_missing" in found
+    assert found["revoked_share"]["blocked"] == "ownership_disagreement"
+    assert "action" not in found["revoked_share"]
+
+
+def test_member_matching_the_label_is_never_changed(sweep, bucket):
+    # The labelled user also holds a viewer role with no share record.
+    bucket.bindings.append({"role": VIEWER, "members": {f"user:{OWNER}"}})
+    _, changes = sweep.plan_bucket(
+        bucket, bucket.bindings, {}, Accounts(), args(include_unrecorded=True)
+    )
+    assert f"user:{OWNER}" not in {member for _r, member, _n in changes}
+
+
+class _Table:
+    """Records the order of policy and share reads."""
+
+    def __init__(self, calls, rows):
+        self.calls, self.rows = calls, rows
+
+    def for_bucket(self, name):
+        self.calls.append("shares")
+        return self.rows
+
+
+def test_share_rows_are_read_after_the_policy(sweep):
+    sharee = "returning@example.org"
+    bucket = FakeBucket(
+        bindings=[
+            {"role": ADMIN, "members": {f"user:{OWNER}"}},
+            {"role": VIEWER, "members": {f"user:{sharee}"}},
+        ]
+    )
+    calls = []
+    original = bucket.get_iam_policy
+
+    def get_iam_policy(**kwargs):
+        calls.append("policy")
+        return original(**kwargs)
+
+    bucket.get_iam_policy = get_iam_policy
+    # At read time the share is active again, so nothing is removed.
+    table = _Table(calls, shares_for(bucket, **{sharee: "shared"}))
+    out = SimpleNamespace(emitted=[])
+    out.emit = lambda **record: out.emitted.append(record)
+    sweep.process_bucket(bucket, "p", table, Accounts(), args(apply=True), out)
+    assert calls == ["policy", "shares"]
+    assert f"user:{sharee}" in bucket.members_of(VIEWER)
+    assert bucket.set_policies == []
+
+
+def test_apply_requires_the_database(sweep):
+    with pytest.raises(SystemExit):
+        sweep.main(["--sharing-folder", "1", "--shares-json", "x.json", "--apply"])
