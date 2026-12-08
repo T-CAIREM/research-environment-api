@@ -376,7 +376,7 @@ def export_object(request: entities.ExportSharedBucketObject) -> dict:
         if blob.size > cfg.max_bytes:
             raise TooLargeError(
                 f"The file is larger than the export limit "
-                f"({cfg.max_bytes // 1024**3} GiB)."
+                f"({cfg.max_bytes / 1024**3:.3g} GiB)."
             )
         if blob.content_encoding:
             raise SignatureMismatchError(
