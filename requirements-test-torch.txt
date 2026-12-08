@@ -1,0 +1,7 @@
+# PyTorch for the generated-file tests, CPU build. Installed on its own, from
+# the PyTorch CPU index only and without dependencies (they are pinned in
+# requirements-test-libraries.txt):
+#
+#     pip install --no-deps --index-url https://download.pytorch.org/whl/cpu \
+#         -r requirements-test-torch.txt
+torch==2.15.0
