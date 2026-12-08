@@ -489,7 +489,21 @@ class PickleWalk:
     globals_seen: int = 0
 
 
+# Data containers from model libraries: never counted as a model, and refused
+# as the top-level object.
+DATA_CONTAINER_PREFIXES = (
+    "sklearn.utils._bunch.",
+    "sklearn.utils.Bunch",
+    "sklearn.datasets.",
+    "torch.utils.data.",
+    "tensorflow.python.data.",
+    "keras.src.utils.dataset_utils.",
+)
+
+
 def _is_model_global(qualified: str, modules) -> bool:
+    if qualified.startswith(DATA_CONTAINER_PREFIXES):
+        return False
     top = qualified.split(".", 1)[0]
     return top in modules
 
@@ -620,7 +634,9 @@ TABLE_PREFIXES = (
 def judge_pickle_walk(walk: PickleWalk, limits: Limits, require_complete: bool):
     """Refuse a top-level table or array, and anything that does not reference
     a class from a recognised model library."""
-    if walk.root_class and walk.root_class.startswith(TABLE_PREFIXES):
+    if walk.root_class and walk.root_class.startswith(
+        TABLE_PREFIXES + DATA_CONTAINER_PREFIXES
+    ):
         raise _refuse(f"top-level object is {walk.root_class}")
     if walk.model_global is None:
         if walk.root_plain:

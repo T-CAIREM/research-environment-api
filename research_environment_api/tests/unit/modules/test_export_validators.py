@@ -461,6 +461,14 @@ class TestPickle:
         )
         refused(".pkl", payload, ContentRefusedError)
 
+    def test_library_data_container_is_not_a_model(self):
+        bunch = (
+            b"\x80\x04\x8c\x14sklearn.utils._bunch\x94\x8c\x05Bunch\x94\x93\x94)\x81\x94"
+            b"}\x94\x8c\x04data\x94]\x94(K\x01K\x02eb."
+        )
+        error = refused(".pkl", bunch, ContentRefusedError)
+        assert "Bunch" in error.extra["detail"]
+
     def test_model_wrapping_text(self, fake):
         refused(".pkl", model_pickle(fake, notes=CSV.decode()), ContentRefusedError)
 
