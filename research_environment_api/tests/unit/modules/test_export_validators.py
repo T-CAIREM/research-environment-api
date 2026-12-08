@@ -572,6 +572,13 @@ class TestHdf5:
     def test_signature_only_at_offset_zero(self):
         refused(".h5", CSV[:512] + h5_fixture(), SignatureMismatchError)
 
+    def test_superblock_version(self):
+        data = bytearray(h5_fixture())
+        data[8] = 9
+        refused(".h5", bytes(data), SignatureMismatchError)
+        data[8] = 2
+        refused(".h5", bytes(data), NotCheckableError)
+
     def test_length_must_match_superblock(self):
         refused(".h5", h5_fixture() + CSV, SignatureMismatchError)
 

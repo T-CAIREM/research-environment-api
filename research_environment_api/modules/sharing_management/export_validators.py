@@ -3406,8 +3406,10 @@ class _Hdf5:
         if head[:8] != HDF5_MAGIC:
             raise self.fail("missing HDF5 signature at the start")
         version = head[8]
-        if version not in (0, 1):
+        if version in (2, 3):
             raise _limit("HDF5 superblock version that cannot be checked")
+        if version not in (0, 1):
+            raise self.fail("unknown superblock version")
         if head[9:12] != b"\x00\x00\x00" or head[12] != 0 or head[15] != 0:
             raise _limit("HDF5 format variant that cannot be checked")
         self.O, self.L = head[13], head[14]
