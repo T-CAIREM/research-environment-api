@@ -58,10 +58,11 @@ def project(mocker):
 
 @pytest.fixture
 def recorded_sharees(mocker):
-    """Emails the sharing table lists as sharees of the bucket."""
+    """Emails with an active share of the bucket in the sharing table (made by
+    the owner). Tests remove emails to model revoked shares."""
     sharees = {RW_SHAREE, LEGACY_RW_SHAREE, RO_SHAREE}
     mocker.patch.object(
-        access, "is_active_sharee", side_effect=lambda bucket, email: email in sharees
+        access, "has_active_share", side_effect=lambda bucket, email: email in sharees
     )
     return sharees
 
@@ -109,14 +110,18 @@ class TestRoles:
         bucket.bindings = [{"role": VIEWER, "members": {f"user:{RO_SHAREE}"}}]
         assert access.user_role(bucket, bucket.bindings, OWNER) is None
 
-    def test_admin_binding_without_label_match_is_not_owner(self, env, bucket):
+    def test_admin_binding_without_label_match_or_share_gives_nothing(
+        self, env, bucket
+    ):
         bucket.labels = {"cloud_identity_username": "someone-else"}
+        assert access.user_role(bucket, bucket.bindings, OWNER) is None
+        # Active sharees keep what their share gives them.
         assert (
-            access.user_role(bucket, bucket.bindings, OWNER)
+            access.user_role(bucket, bucket.bindings, RW_SHAREE)
             == access.BucketRole.READ_WRITE
         )
 
-    def test_recorded_sharee_who_relabels_the_bucket_is_not_owner(self, env, bucket):
+    def test_active_sharee_named_by_the_label_is_not_owner(self, env, bucket):
         bucket.labels = {"cloud_identity_username": "legacy-writer"}
         assert (
             access.user_role(bucket, bucket.bindings, LEGACY_RW_SHAREE)
@@ -586,10 +591,70 @@ class TestDetailAndMounts:
         ]
 
 
-def test_active_sharee_lookup_ignores_revoked_rows(mock_db_session):
-    query = mock_db_session.query.return_value
-    query.filter_by.return_value.first.return_value = None
-    assert access.is_active_sharee("b", OWNER) is False
-    query.filter_by.assert_called_once_with(
-        bucket_name="b", accessor_email=OWNER, state=enums.SharingState.SHARED
+def _share_rows(mock_db_session, *sharers):
+    rows = [SimpleNamespace(sharer_email=sharer) for sharer in sharers]
+    mock_db_session.query.return_value.filter_by.return_value = rows
+    return mock_db_session.query.return_value.filter_by
+
+
+def test_active_share_lookup_reads_only_active_rows(mock_db_session):
+    filter_by = _share_rows(mock_db_session)
+    assert access.has_active_share("b", RW_SHAREE) is False
+    filter_by.assert_called_once_with(
+        bucket_name="b", accessor_email=RW_SHAREE, state=enums.SharingState.SHARED
     )
+
+
+def test_self_share_rows_are_ignored(mock_db_session):
+    _share_rows(mock_db_session, OWNER.upper())
+    assert access.has_active_share("b", OWNER) is False
+    _share_rows(mock_db_session, OWNER, "someone@example.org")
+    assert access.has_active_share("b", OWNER) is True
+
+
+class TestShareRowRules:
+    """Write roles count only with an active share; self-shares never count."""
+
+    def test_revoked_legacy_admin_sharee_has_no_access(
+        self, env, bucket, recorded_sharees
+    ):
+        recorded_sharees.discard(LEGACY_RW_SHAREE)
+        assert access.user_role(bucket, bucket.bindings, LEGACY_RW_SHAREE) is None
+        with pytest.raises(exceptions.InsufficientPermissionsError):
+            services.generate_signed_url(
+                entities.GenerateSignedUrl(
+                    filename="m.pt",
+                    size=5,
+                    bucket_name="b",
+                    user_email=LEGACY_RW_SHAREE,
+                )
+            )
+        with pytest.raises(exceptions.InsufficientPermissionsError):
+            services.get_shared_bucket_content(
+                entities.GetSharedBucketContent(
+                    bucket_name="b", subdir="", user_email=LEGACY_RW_SHAREE
+                )
+            )
+
+    def test_object_admin_without_active_share_has_no_access(
+        self, env, bucket, recorded_sharees
+    ):
+        recorded_sharees.discard(RW_SHAREE)
+        assert access.user_role(bucket, bucket.bindings, RW_SHAREE) is None
+
+    def test_write_role_with_read_mode_share_is_read(self, env, bucket):
+        bucket.bindings.append(
+            {"role": VIEWER, "members": {f"user:{LEGACY_RW_SHAREE}"}}
+        )
+        assert (
+            access.user_role(bucket, bucket.bindings, LEGACY_RW_SHAREE)
+            == access.BucketRole.READ
+        )
+
+    def test_owner_with_a_self_share_row_stays_owner(
+        self, storage, project, bucket, mock_db_session
+    ):
+        _share_rows(mock_db_session, OWNER)
+        assert (
+            access.user_role(bucket, bucket.bindings, OWNER) == access.BucketRole.OWNER
+        )

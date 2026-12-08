@@ -2,24 +2,28 @@
 
 One place defines:
 - what a platform shared bucket is (``is_platform_shared_bucket``), and
-- a user's role on one (``user_role``), derived from the bucket's IAM bindings.
+- a user's role on one (``user_role``), from the bucket's IAM bindings and,
+  for write access by anyone but the owner, the active share in the sharing
+  table.
 
-Roles, from the bindings the sharing endpoints grant:
-- owner: holds ``roles/storage.admin`` AND is the user named by the bucket's
-  ``cloud_identity_username`` label AND is not an active sharee of the bucket
-  in the sharing table. The binding is required; the label only says which of
-  the admins is the owner. A label alone grants nothing. (Revoked rows do not
-  count: on dev an owner had once shared the bucket with themselves and
-  revoked it.)
-- read_write: holds ``roles/storage.objectAdmin`` (current read-write shares) or
-  ``roles/storage.admin`` without being the owner (read-write shares granted
-  before objectAdmin was used).
-- read: holds ``roles/storage.objectViewer``.
+Roles:
+- owner: holds ``roles/storage.admin``, is the user named by the bucket's
+  ``cloud_identity_username`` label, and is not the sharee of an active share
+  of the bucket made by someone else. The binding is required; the label only
+  says which admin is the owner. A label alone grants nothing.
+- read_write: holds ``roles/storage.objectAdmin`` or ``roles/storage.admin``
+  and is the sharee of an active share of the bucket, and does not also hold
+  ``roles/storage.objectViewer`` (a share last set to read mode).
+- read: holds ``roles/storage.objectViewer``, or holds a write role while the
+  active share says read.
+A write role without an active share gives no access.
+
+Share rows whose sharer is also the sharee are ignored everywhere.
 
 Where the label and the bindings disagree (the labelled user holds no admin
 binding), nobody is the owner: sharing, revoking and deleting the bucket are
-refused until an operator fixes the bucket; the other users keep what their own
-binding gives them.
+refused until an operator fixes the bucket; the other users keep what their
+own share gives them.
 """
 
 import time
@@ -147,39 +151,41 @@ def bucket_project_id(bucket) -> Optional[str]:
     return project["project_id"] if project else None
 
 
-def is_active_sharee(bucket_name: str, email: str) -> bool:
+def has_active_share(bucket_name: str, email: str) -> bool:
     """True if the sharing table holds an active share of the bucket with
-    ``email`` as the sharee (accessor)."""
+    ``email`` as the sharee, made by someone other than ``email``."""
     with app.database_session() as session:
-        return (
-            session.query(models.SharingData.id)
-            .filter_by(
+        sharers = [
+            row.sharer_email
+            for row in session.query(models.SharingData.sharer_email).filter_by(
                 bucket_name=bucket_name,
                 accessor_email=email,
                 state=enums.SharingState.SHARED,
             )
-            .first()
-            is not None
-        )
+        ]
+    return any((sharer or "").lower() != email.lower() for sharer in sharers)
 
 
 def user_role(bucket, bindings: Iterable, email: str) -> Optional[BucketRole]:
-    """The user's role on the bucket, or None when the user holds no platform
-    role on it."""
+    """The user's role on the bucket, or None when the user has no access."""
     bindings = list(bindings)
     roles = granted_roles(bindings, email)
     if not roles:
         return None
     labels = bucket.labels or {}
+    write_role = ADMIN_ROLE in roles or WRITER_ROLE in roles
+    shared = has_active_share(bucket.name, email) if write_role else None
     if (
         ADMIN_ROLE in roles
         and labels.get(OWNER_LABEL) == username_of(email)
-        and not is_active_sharee(bucket.name, email)
+        and not shared
     ):
         return BucketRole.OWNER
-    if ADMIN_ROLE in roles or WRITER_ROLE in roles:
-        return BucketRole.READ_WRITE
-    return BucketRole.READ
+    if write_role and shared:
+        return BucketRole.READ if READER_ROLE in roles else BucketRole.READ_WRITE
+    if READER_ROLE in roles:
+        return BucketRole.READ
+    return None
 
 
 def bucket_bindings(bucket) -> list:

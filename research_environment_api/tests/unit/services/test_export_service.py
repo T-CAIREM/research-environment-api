@@ -121,7 +121,7 @@ def env(mocker, mock_config, bucket, copies, monkeypatch):
     mocker.patch.object(access, "_lookup_project", return_value=sharing_project())
     mocker.patch.object(
         access,
-        "is_active_sharee",
+        "has_active_share",
         side_effect=lambda b, email: email in {RW_SHAREE, LEGACY_RW_SHAREE, RO_SHAREE},
     )
     monkeypatch.setenv("MODEL_EXPORT_BUCKET", EXPORT_BUCKET)
