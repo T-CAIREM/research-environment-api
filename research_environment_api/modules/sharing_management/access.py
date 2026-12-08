@@ -6,9 +6,11 @@ One place defines:
 
 Roles, from the bindings the sharing endpoints grant:
 - owner: holds ``roles/storage.admin`` AND is the user named by the bucket's
-  ``cloud_identity_username`` label AND was never recorded as a sharee of the
-  bucket. The binding is required; the label only says which of the admins is
-  the owner. A label alone grants nothing.
+  ``cloud_identity_username`` label AND is not an active sharee of the bucket
+  in the sharing table. The binding is required; the label only says which of
+  the admins is the owner. A label alone grants nothing. (Revoked rows do not
+  count: on dev an owner had once shared the bucket with themselves and
+  revoked it.)
 - read_write: holds ``roles/storage.objectAdmin`` (current read-write shares) or
   ``roles/storage.admin`` without being the owner (read-write shares granted
   before objectAdmin was used).
@@ -145,13 +147,17 @@ def bucket_project_id(bucket) -> Optional[str]:
     return project["project_id"] if project else None
 
 
-def is_recorded_sharee(bucket_name: str, email: str) -> bool:
-    """True if the sharing table ever recorded ``email`` as a sharee (accessor)
-    of the bucket, whatever the share's state."""
+def is_active_sharee(bucket_name: str, email: str) -> bool:
+    """True if the sharing table holds an active share of the bucket with
+    ``email`` as the sharee (accessor)."""
     with app.database_session() as session:
         return (
             session.query(models.SharingData.id)
-            .filter_by(bucket_name=bucket_name, accessor_email=email)
+            .filter_by(
+                bucket_name=bucket_name,
+                accessor_email=email,
+                state=enums.SharingState.SHARED,
+            )
             .first()
             is not None
         )
@@ -168,7 +174,7 @@ def user_role(bucket, bindings: Iterable, email: str) -> Optional[BucketRole]:
     if (
         ADMIN_ROLE in roles
         and labels.get(OWNER_LABEL) == username_of(email)
-        and not is_recorded_sharee(bucket.name, email)
+        and not is_active_sharee(bucket.name, email)
     ):
         return BucketRole.OWNER
     if ADMIN_ROLE in roles or WRITER_ROLE in roles:

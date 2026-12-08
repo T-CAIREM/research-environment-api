@@ -61,7 +61,7 @@ def recorded_sharees(mocker):
     """Emails the sharing table lists as sharees of the bucket."""
     sharees = {RW_SHAREE, LEGACY_RW_SHAREE, RO_SHAREE}
     mocker.patch.object(
-        access, "is_recorded_sharee", side_effect=lambda bucket, email: email in sharees
+        access, "is_active_sharee", side_effect=lambda bucket, email: email in sharees
     )
     return sharees
 
@@ -584,3 +584,12 @@ class TestDetailAndMounts:
         assert [(b.bucket_name, b.is_owner, b.is_admin) for b in result] == [
             (bucket.name, False, False)
         ]
+
+
+def test_active_sharee_lookup_ignores_revoked_rows(mock_db_session):
+    query = mock_db_session.query.return_value
+    query.filter_by.return_value.first.return_value = None
+    assert access.is_active_sharee("b", OWNER) is False
+    query.filter_by.assert_called_once_with(
+        bucket_name="b", accessor_email=OWNER, state=enums.SharingState.SHARED
+    )
