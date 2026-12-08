@@ -24,6 +24,8 @@ class SharedBucketCreationRequest(Schema):
 
 class SharedBucketDeletionRequest(Schema):
     bucket_name = fields.Str(required=True)
+    # Optional for compatibility; when given, the user must own the bucket.
+    user_email = fields.Str(validate=validate.Email())
 
 
 class ShareBucketRequest(Schema):

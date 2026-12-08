@@ -2,7 +2,13 @@ from enum import StrEnum
 
 
 class IamSharingRole(StrEnum):
+    # The bucket owner. Read-write shares granted before WRITER existed also
+    # hold this role.
     ADMIN = "roles/storage.admin"
+    # Read-write sharees: read, write and delete objects; no change to the
+    # bucket's IAM policy, labels or settings.
+    WRITER = "roles/storage.objectAdmin"
+    # Read-only sharees.
     USER = "roles/storage.objectViewer"
 
 
@@ -19,3 +25,8 @@ class SharingState(StrEnum):
 class BucketPermissions(StrEnum):
     READ_WRITE = "read_write"
     READ = "read"
+
+
+class ExportDecision(StrEnum):
+    ALLOWED = "allowed"
+    REFUSED = "refused"

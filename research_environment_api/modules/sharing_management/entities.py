@@ -1,7 +1,7 @@
 import random
 import string
 from dataclasses import dataclass, field
-from typing import Self
+from typing import Optional, Self
 from enum import StrEnum
 
 from research_environment_api.modules.workbench_management.entities import (
@@ -40,6 +40,9 @@ class SharedBucketCreation:
 @dataclass
 class SharedBucketDeletion:
     bucket_name: str
+    # Optional for now so older portal releases keep working; when given, the
+    # user must own the bucket.
+    user_email: Optional[str] = None
 
 
 @dataclass
@@ -58,11 +61,15 @@ class SharedBucket:
     is_admin: bool
 
     @classmethod
-    def from_storage_instance(
-        cls, instance: GCPBucket, username: str, is_admin: bool
-    ) -> Self:
-        is_owner = instance.labels["cloud_identity_username"] == username
-        return cls(bucket_name=instance.name, is_owner=is_owner, is_admin=is_admin)
+    def from_role(cls, instance: GCPBucket, role: str) -> Self:
+        """``role`` is an access.BucketRole. ``is_admin`` means the user may
+        write (upload, create folders, delete): the owner and read-write
+        sharees."""
+        return cls(
+            bucket_name=instance.name,
+            is_owner=role == "owner",
+            is_admin=role in ("owner", "read_write"),
+        )
 
 
 @dataclass
@@ -127,6 +134,21 @@ class SharedBucketObject:
     full_path: str
     size: str = None
     modification_time: str = None
+    size_bytes: Optional[int] = None
+    generation: Optional[int] = None
+    # Cheap pre-check for the UI (extension and size); the export endpoint
+    # runs the full check.
+    exportable: bool = False
+    export_refusal: Optional[str] = None
+
+
+@dataclass
+class ExportSharedBucketObject:
+    bucket_name: str
+    full_path: str
+    user_email: str
+    generation: Optional[int] = None
+    caller: Optional[str] = None
 
 
 @dataclass
