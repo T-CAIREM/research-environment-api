@@ -3,6 +3,7 @@ from flask import g, request
 from research_environment_api.modules.sharing_management import (
     entities,
     export,
+    export_release,
     services,
 )
 from research_environment_api.web.sharing_management import (
@@ -205,6 +206,10 @@ def export_shared_bucket_object():
 
     result = export.export_object(export_entity)
 
+    if result.get("state") == "pending_release":
+        return schemas.ExportRequestView().dump(result), 202
+    if result.get("state") == "released":
+        return schemas.ExportRequestView().dump(result), 200
     return schemas.ExportSharedBucketObjectResponse().dump(result), 200
 
 
@@ -364,3 +369,231 @@ def get_shared_bucket(email: str, bucket_name: str):
     serialized_shared_bucket = schemas.SharedBucket().dump(shared_bucket)
 
     return serialized_shared_bucket, 200
+
+
+# --------------------------------------------------------------------------
+# Export requests held for staff release
+# --------------------------------------------------------------------------
+
+
+@sharing_management_bp.get("/export/requests")
+@validate_token
+def list_export_requests():
+    """The requester's export requests of the last 30 days.
+    ---
+    get:
+      tags:
+        - sharing_management
+      parameters:
+        - in: query
+          name: user_email
+          schema:
+            type: string
+          required: true
+      responses:
+        200:
+          content:
+            application/json:
+              schema: ExportRequestList
+    """
+    user_email = ownership.require_acting_user(
+        request.args.get("user_email"), "Export request list"
+    )
+    if not user_email:
+        raise ownership.ActingUserRequiredError
+    exports = export_release.list_requests(user_email)
+    return schemas.ExportRequestList().dump({"exports": exports}), 200
+
+
+@sharing_management_bp.get("/export/requests/<export_id>")
+@validate_token
+def get_export_request(export_id: str):
+    """One of the requester's export requests.
+    ---
+    get:
+      tags:
+        - sharing_management
+      parameters:
+        - in: query
+          name: user_email
+          schema:
+            type: string
+          required: true
+      responses:
+        200:
+          content:
+            application/json:
+              schema: ExportRequestView
+    """
+    user_email = request.args.get("user_email")
+    if not user_email:
+        raise ownership.ActingUserRequiredError
+    view = export_release.get_request(export_id, user_email)
+    return schemas.ExportRequestView().dump(view), 200
+
+
+@sharing_management_bp.post("/export/requests/<export_id>/link")
+@validate_token
+def get_export_link(export_id: str):
+    """A short-lived download link for a released export request.
+    ---
+    post:
+      tags:
+        - sharing_management
+      requestBody:
+        content:
+          application/json:
+            schema: ExportLinkRequest
+      responses:
+        200:
+          content:
+            application/json:
+              schema: ExportSharedBucketObjectResponse
+    """
+    body = schemas.ExportLinkRequest().load(request.get_json())
+    result = export_release.issue_link(export_id, body["user_email"])
+    return schemas.ExportSharedBucketObjectResponse().dump(result), 200
+
+
+@sharing_management_bp.get("/export/review")
+@validate_token
+def list_export_reviews():
+    """Export requests for reviewers, oldest first.
+    ---
+    get:
+      tags:
+        - sharing_management
+      parameters:
+        - in: query
+          name: staff_email
+          schema:
+            type: string
+          required: true
+        - in: query
+          name: state
+          schema:
+            type: string
+        - in: query
+          name: limit
+          schema:
+            type: integer
+      responses:
+        200:
+          content:
+            application/json:
+              schema: ExportReviewList
+    """
+    try:
+        limit = int(request.args.get("limit") or 50)
+    except ValueError:
+        limit = 50
+    exports = export_release.staff_list(
+        request.args.get("staff_email"), request.args.get("state"), limit
+    )
+    return schemas.ExportReviewList().dump({"exports": exports}), 200
+
+
+@sharing_management_bp.get("/export/review/<export_id>")
+@validate_token
+def get_export_review(export_id: str):
+    """One export request for a reviewer.
+    ---
+    get:
+      tags:
+        - sharing_management
+      parameters:
+        - in: query
+          name: staff_email
+          schema:
+            type: string
+          required: true
+      responses:
+        200:
+          content:
+            application/json:
+              schema: ExportReviewView
+    """
+    view = export_release.staff_get(request.args.get("staff_email"), export_id)
+    return schemas.ExportReviewView().dump(view), 200
+
+
+@sharing_management_bp.post("/export/review/<export_id>/release")
+@validate_token
+def release_export(export_id: str):
+    """Release a held export request.
+    ---
+    post:
+      tags:
+        - sharing_management
+      requestBody:
+        content:
+          application/json:
+            schema: ExportReviewRequest
+      responses:
+        200:
+          content:
+            application/json:
+              schema: ExportReviewView
+    """
+    body = _staff_body(schemas.ExportReviewRequest())
+    view = export_release.release(body["staff_email"], export_id, body.get("note"))
+    return schemas.ExportReviewView().dump(view), 200
+
+
+@sharing_management_bp.post("/export/review/<export_id>/deny")
+@validate_token
+def deny_export(export_id: str):
+    """Deny a held export request.
+    ---
+    post:
+      tags:
+        - sharing_management
+      requestBody:
+        content:
+          application/json:
+            schema: ExportDenyRequest
+      responses:
+        200:
+          content:
+            application/json:
+              schema: ExportReviewView
+    """
+    body = _staff_body(schemas.ExportDenyRequest())
+    view = export_release.deny(
+        body["staff_email"], export_id, body["deny_reason"], body.get("note")
+    )
+    return schemas.ExportReviewView().dump(view), 200
+
+
+@sharing_management_bp.post("/export/review/<export_id>/inspect")
+@validate_token
+def inspect_export(export_id: str):
+    """A short-lived link to the checked copy, for a reviewer.
+    ---
+    post:
+      tags:
+        - sharing_management
+      requestBody:
+        content:
+          application/json:
+            schema: ExportInspectRequest
+      responses:
+        200:
+          content:
+            application/json:
+              schema: ExportInspectResponse
+    """
+    body = _staff_body(schemas.ExportInspectRequest())
+    result = export_release.inspect(body["staff_email"], export_id)
+    return schemas.ExportInspectResponse().dump(result), 200
+
+
+def _staff_body(schema) -> dict:
+    body = request.get_json() or {}
+    if not body.get("staff_email"):
+        from research_environment_api.modules.sharing_management.exceptions import (
+            StaffEmailRequiredError,
+        )
+
+        raise StaffEmailRequiredError
+    return schema.load(body)

@@ -17,6 +17,8 @@ import tempfile
 from dataclasses import dataclass
 from os import environ
 
+from research_environment_api.modules.logger import logger
+
 DEFAULT_ALLOWED_EXTENSIONS = (
     ".pt,.pth,.safetensors,.onnx,.gguf,.h5,.keras,.tflite,.pkl,.joblib,.rds"
 )
@@ -41,6 +43,10 @@ DEFAULT_TEXT_BUDGET_BYTES = 80 * 1024
 DEFAULT_ROW_LINES = 16
 DEFAULT_R_TABLE_ROWS = 100
 DEFAULT_MEMBER_INFLATE_MAX_BYTES = 256 * 1024**2
+DEFAULT_RELEASE_HOLD_SECONDS = 14 * 86400
+DEFAULT_MAX_PENDING_PER_USER = 5
+DEFAULT_STAFF_LINK_SECONDS = 300
+RELEASE_MODES = ("hold_all", "auto")
 
 
 # Settings for which 0 has a meaning: no limit (the per-user and per-bucket
@@ -53,6 +59,7 @@ ZERO_ALLOWED = (
     "MODEL_EXPORT_BUCKET_LIMIT_BYTES",
     "MODEL_EXPORT_VALIDATION_SLOTS",
     "MODEL_EXPORT_VALIDATION_SLOT_WAIT_SECONDS",
+    "MODEL_EXPORT_MAX_PENDING_PER_USER",
 )
 
 
@@ -118,6 +125,16 @@ class ExportConfig:
     row_lines: int = DEFAULT_ROW_LINES
     r_table_rows: int = DEFAULT_R_TABLE_ROWS
     member_inflate_max_bytes: int = DEFAULT_MEMBER_INFLATE_MAX_BYTES
+    release_mode: str = "hold_all"
+    release_hold_seconds: int = DEFAULT_RELEASE_HOLD_SECONDS
+    max_pending_per_user: int = DEFAULT_MAX_PENDING_PER_USER
+    staff: tuple = ()
+    staff_link_seconds: int = DEFAULT_STAFF_LINK_SECONDS
+
+    @property
+    def holds_for_release(self) -> bool:
+        """Whether an export that passes the checks waits for staff release."""
+        return self.release_mode != "auto"
 
     @property
     def enabled(self) -> bool:
@@ -228,7 +245,38 @@ def load() -> ExportConfig:
         member_inflate_max_bytes=_int(
             "MODEL_EXPORT_MEMBER_INFLATE_MAX_BYTES", DEFAULT_MEMBER_INFLATE_MAX_BYTES
         ),
+        release_mode=release_mode(),
+        release_hold_seconds=_int(
+            "MODEL_EXPORT_RELEASE_HOLD_SECONDS", DEFAULT_RELEASE_HOLD_SECONDS
+        ),
+        max_pending_per_user=_int(
+            "MODEL_EXPORT_MAX_PENDING_PER_USER", DEFAULT_MAX_PENDING_PER_USER
+        ),
+        staff=tuple(
+            sorted(
+                {
+                    e.strip().lower()
+                    for e in (environ.get("MODEL_EXPORT_STAFF") or "").split(",")
+                    if e.strip()
+                }
+            )
+        ),
+        staff_link_seconds=_int(
+            "MODEL_EXPORT_STAFF_LINK_SECONDS", DEFAULT_STAFF_LINK_SECONDS
+        ),
     )
+
+
+def release_mode() -> str:
+    """MODEL_EXPORT_RELEASE_MODE: ``hold_all`` (the default) holds every export
+    that passes the checks for staff release; ``auto`` issues the link at once.
+    Unset, empty or any other value is ``hold_all``; another value is logged."""
+    raw = (environ.get("MODEL_EXPORT_RELEASE_MODE") or "").strip().lower()
+    if raw in RELEASE_MODES:
+        return raw
+    if raw:
+        logger.error("MODEL_EXPORT_RELEASE_MODE %r is not a mode; holding", raw)
+    return "hold_all"
 
 
 _DTYPE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]*\Z")

@@ -1004,6 +1004,17 @@ class Ledger:
             if piece:
                 self.values.append(piece.replace("\\n", "\n").replace("\\r", "\n"))
 
+    def summary(self) -> dict:
+        """What the checks found, for a reviewer."""
+        counts = row_signature_counts("\n".join(self.values)) if self.values else {}
+        return {
+            "text_bytes": self.text_bytes,
+            "text_budget": self.budget,
+            "row_lines_max": max(counts.values()) if counts else 0,
+            "payload_windows": self.windows_checked,
+            "payload_result": "no text found",
+        }
+
     def check_rows(self):
         if not self.values:
             return
@@ -2419,6 +2430,7 @@ class ValidationResult:
     format: str
     content_check: str
     detail: Optional[str] = None
+    summary: Optional[dict] = None
 
 
 class Validator:
@@ -2464,7 +2476,9 @@ class Validator:
             EOFError,
         ):
             raise _mismatch(self, "malformed structure")
-        return ValidationResult(self.name, ContentCheck.PASSED)
+        return ValidationResult(
+            self.name, ContentCheck.PASSED, summary=ledger.summary()
+        )
 
 
 def _bounded_product(dims, ceiling: int) -> Optional[int]:

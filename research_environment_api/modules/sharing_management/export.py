@@ -57,6 +57,7 @@ from research_environment_api.modules.sharing_management.exceptions import (
     SharingError,
     SignatureMismatchError,
     TooLargeError,
+    TooManyPendingError,
     ValidationFailuresExceededError,
     ValidatorFailedError,
 )
@@ -167,6 +168,9 @@ class _Record:
     export_object: Optional[str] = None
     export_generation: Optional[int] = None
     link_expires_at: Optional[datetime] = None
+    project_number: Optional[str] = None
+    check_summary: Optional[str] = None
+    hold_expires_at: Optional[datetime] = None
 
     COLUMNS = (
         "user_email",
@@ -189,6 +193,9 @@ class _Record:
         "export_object",
         "export_generation",
         "link_expires_at",
+        "project_number",
+        "check_summary",
+        "hold_expires_at",
     )
 
     def columns(self) -> dict:
@@ -265,10 +272,30 @@ def _stale_before(record: _Record, cfg) -> datetime:
 
 
 def _counted(record: _Record, cfg):
-    """Rows that count towards the volume limits: allowed, and pending rows
-    that are not stale."""
+    """Rows that count towards the volume limits: allowed and released, held
+    rows inside their hold, and pending rows that are not stale."""
     return or_(
-        models.ExportRecord.decision == ExportDecision.ALLOWED.value,
+        models.ExportRecord.decision.in_(
+            [ExportDecision.ALLOWED.value, ExportDecision.RELEASED.value]
+        ),
+        and_(
+            models.ExportRecord.decision == ExportDecision.PENDING_RELEASE.value,
+            models.ExportRecord.hold_expires_at > record.created_at,
+        ),
+        and_(
+            models.ExportRecord.decision == PENDING,
+            models.ExportRecord.created_at >= _stale_before(record, cfg),
+        ),
+    )
+
+
+def _held(record: _Record, cfg):
+    """Requests of the user waiting for review, or still being checked."""
+    return or_(
+        and_(
+            models.ExportRecord.decision == ExportDecision.PENDING_RELEASE.value,
+            models.ExportRecord.hold_expires_at > record.created_at,
+        ),
         and_(
             models.ExportRecord.decision == PENDING,
             models.ExportRecord.created_at >= _stale_before(record, cfg),
@@ -445,6 +472,17 @@ def _reserve(record: _Record, cfg: export_config.ExportConfig):
                     detail=(f"window use {used_bytes} bytes / {used_count} exports"),
                     retry_after_seconds=retry_after,
                 )
+            if cfg.holds_for_release and cfg.max_pending_per_user > 0:
+                held = (
+                    session.query(func.count(models.ExportRecord.id))
+                    .filter(
+                        models.ExportRecord.user_email == record.user_email,
+                        _held(record, cfg),
+                    )
+                    .scalar()
+                )
+                if held >= cfg.max_pending_per_user:
+                    raise TooManyPendingError(detail=f"{held} requests held")
             row = models.ExportRecord(id=record.export_id, created_at=record.created_at)
             for name, value in record.columns().items():
                 setattr(row, name, value)
@@ -495,8 +533,14 @@ def _sign(copy_blob, filename: str, generation: int, cfg) -> tuple:
     return signed_url, expires_at
 
 
+def _project_number(bucket) -> Optional[str]:
+    number = getattr(bucket, "project_number", None)
+    return str(number) if isinstance(number, int) or str(number).isdigit() else None
+
+
 def _payload(record: _Record, signed_url: str, cfg) -> dict:
     return {
+        "state": record.decision,
         "export_id": str(record.export_id),
         "signed_url": signed_url,
         "expires_at": record.link_expires_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -649,7 +693,17 @@ def export_object(request: entities.ExportSharedBucketObject) -> dict:
                 detail=f"content-encoding {blob.content_encoding}",
             )
 
+        record.project_number = _project_number(bucket)
         previous, in_progress = _previous_export(record, cfg)
+        if cfg.holds_for_release:
+            from research_environment_api.modules.sharing_management import (
+                export_release,
+            )
+
+            existing = export_release.existing_request(record, cfg)
+            if existing is not None:
+                return existing
+            previous = None
         if previous is not None:
             payload = _reissue(previous, record, cfg)
             if payload is not None:
@@ -680,9 +734,20 @@ def export_object(request: entities.ExportSharedBucketObject) -> dict:
                 isolate=cfg.validator_isolation,
             )
         record.content_check = result.content_check
+        if result.summary is not None:
+            record.check_summary = json.dumps(result.summary)
 
         try:
             copy = _copy_to_export_bucket(blob, record, cfg)
+            if cfg.holds_for_release:
+                record.export_bucket = cfg.bucket
+                record.export_object = copy.name
+                record.export_generation = copy.generation
+                from research_environment_api.modules.sharing_management import (
+                    export_release,
+                )
+
+                return export_release.hold(record, cfg)
             signed_url, expires_at = _sign(
                 copy, record.object_name.rsplit("/", 1)[-1], copy.generation, cfg
             )

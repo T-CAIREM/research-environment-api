@@ -29,6 +29,9 @@ NUMERIC = (
     "MODEL_EXPORT_ROW_LINES",
     "MODEL_EXPORT_R_TABLE_ROWS",
     "MODEL_EXPORT_MEMBER_INFLATE_MAX_BYTES",
+    "MODEL_EXPORT_RELEASE_HOLD_SECONDS",
+    "MODEL_EXPORT_MAX_PENDING_PER_USER",
+    "MODEL_EXPORT_STAFF_LINK_SECONDS",
 )
 ZERO_ALLOWED = (
     "MODEL_EXPORT_USER_LIMIT_BYTES",
@@ -38,6 +41,7 @@ ZERO_ALLOWED = (
     "MODEL_EXPORT_BUCKET_LIMIT_BYTES",
     "MODEL_EXPORT_VALIDATION_SLOTS",
     "MODEL_EXPORT_VALIDATION_SLOT_WAIT_SECONDS",
+    "MODEL_EXPORT_MAX_PENDING_PER_USER",
 )
 
 
@@ -154,3 +158,30 @@ class TestExtraEntries:
         with pytest.raises(export_config.ConfigurationError) as error:
             export_config.load()
         assert self.TYPES in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "value, mode",
+    [
+        (None, "hold_all"),
+        ("", "hold_all"),
+        ("hold_all", "hold_all"),
+        ("AUTO", "auto"),
+        ("auto ", "auto"),
+        ("hold-all", "hold_all"),
+        ("off", "hold_all"),
+    ],
+)
+def test_release_mode_holds_unless_auto(monkeypatch, value, mode):
+    if value is None:
+        monkeypatch.delenv("MODEL_EXPORT_RELEASE_MODE", raising=False)
+    else:
+        monkeypatch.setenv("MODEL_EXPORT_RELEASE_MODE", value)
+    cfg = export_config.load()
+    assert cfg.release_mode == mode
+    assert cfg.holds_for_release == (mode == "hold_all")
+
+
+def test_staff_list(monkeypatch):
+    monkeypatch.setenv("MODEL_EXPORT_STAFF", " Reviewer@Example.org, ,b@example.org")
+    assert export_config.load().staff == ("b@example.org", "reviewer@example.org")

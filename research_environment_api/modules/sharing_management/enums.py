@@ -30,3 +30,28 @@ class BucketPermissions(StrEnum):
 class ExportDecision(StrEnum):
     ALLOWED = "allowed"
     REFUSED = "refused"
+    PENDING_RELEASE = "pending_release"
+    RELEASED = "released"
+    DENIED = "denied"
+    EXPIRED = "expired"
+
+
+class ReleaseMode(StrEnum):
+    HOLD_ALL = "hold_all"
+    AUTO = "auto"
+
+
+class DenyReason(StrEnum):
+    CONTAINS_DATA = "contains_data"
+    NOT_A_MODEL = "not_a_model"
+    EXCESSIVE_TEXT = "excessive_text"
+    POLICY = "policy"
+    OTHER = "other"
+
+
+class ExportAction(StrEnum):
+    RELEASE = "release"
+    DENY = "deny"
+    INSPECT = "inspect"
+    LINK = "link"
+    EXPIRE = "expire"

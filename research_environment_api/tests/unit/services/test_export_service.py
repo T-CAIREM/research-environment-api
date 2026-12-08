@@ -128,6 +128,9 @@ def env(mocker, mock_config, bucket, copies, monkeypatch):
     monkeypatch.setenv("API_CALLER_ALLOWLIST_MODE", "enforce")
     monkeypatch.setenv("API_ALLOWED_CALLERS", "portal@example.org")
     monkeypatch.setenv("MODEL_EXPORT_VALIDATOR_ISOLATION", "inline")
+    # These tests cover the checks and the link issued at once; the hold for
+    # staff release is covered in test_export_release.py.
+    monkeypatch.setenv("MODEL_EXPORT_RELEASE_MODE", "auto")
     for name in (
         "MODEL_EXPORT_ALLOWED_EXTENSIONS",
         "MODEL_EXPORT_MAX_BYTES",
@@ -769,10 +772,12 @@ class TestRunnerFailures:
             [
                 ("read", 0, 9),
                 ("readmany", [(10, 19), (20, 29)]),
-                ("result", "f", "passed"),
+                ("result", "f", "passed", {"text_bytes": 1}),
             ]
         )
-        assert call().format == "f"
+        result = call()
+        assert result.format == "f"
+        assert result.summary == {"text_bytes": 1}
         assert reads == [(0, 9), (10, 19), (20, 29)]
         assert connection.sent == [("data", b"x" * 10), ("data", [b"x" * 10] * 2)]
 
@@ -796,7 +801,11 @@ class TestParentReadCaps:
 
     def test_exactly_the_budget_is_served(self, child):
         call, *_ = child(
-            [("read", 0, 9), ("readmany", [(10, 14), (15, 19)]), ("result", "f", "p")],
+            [
+                ("read", 0, 9),
+                ("readmany", [(10, 14), (15, 19)]),
+                ("result", "f", "p", None),
+            ],
             read_budget_bytes=20,
         )
         assert call().format == "f"
@@ -812,7 +821,11 @@ class TestParentReadCaps:
 
     def test_range_outside_the_object_is_not_read(self, child):
         call, connection, _process, reads = child(
-            [("read", 90, 100), ("readmany", [(0, 1), (-1, 2)]), ("result", "f", "p")]
+            [
+                ("read", 90, 100),
+                ("readmany", [(0, 1), (-1, 2)]),
+                ("result", "f", "p", None),
+            ]
         )
         call()
         assert reads == []

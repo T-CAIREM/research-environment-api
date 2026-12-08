@@ -436,6 +436,15 @@ def export_datasets_total_usage_time():
 
 
 @shared_task
+def expire_held_exports():
+    """Mark export requests held for staff release past their hold deadline
+    as expired."""
+    from research_environment_api.modules.sharing_management import export_release
+
+    return export_release.expire_holds()
+
+
+@shared_task
 def mark_monitoring_entry_for_stale_workbenches():
     with app.database_session() as session:
         with session.begin():

@@ -78,7 +78,7 @@ def _child(conn, extension: str, size: int, limits: dict, memory_bytes: int):
         validator = export_validators.validator_for(extension)
         reader = export_validators.ObjectReader(size, read_range, read_many=read_many)
         result = validator.validate(reader, export_validators.Limits(**limits))
-        conn.send(("result", result.format, result.content_check))
+        conn.send(("result", result.format, result.content_check, result.summary))
     except SharingError as error:
         conn.send(
             (
@@ -196,8 +196,11 @@ def run_validator(
                     parent.send(("refused", "read failed"))
                     raise
                 parent.send(("data", data[0] if kind == "read" else data))
-            elif kind == "result" and len(message) == 3:
-                return export_validators.ValidationResult(message[1], message[2])
+            elif kind == "result" and len(message) == 4:
+                summary = message[3] if isinstance(message[3], dict) else None
+                return export_validators.ValidationResult(
+                    message[1], message[2], summary=summary
+                )
             elif kind == "refused" and len(message) == 5:
                 _, code, text, detail, reason = message
                 error_class = _ERRORS.get(code, ContentRefusedError)
