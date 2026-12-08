@@ -55,3 +55,4 @@ class ExportAction(StrEnum):
     INSPECT = "inspect"
     LINK = "link"
     EXPIRE = "expire"
+    DELETE_COPY = "delete_copy"

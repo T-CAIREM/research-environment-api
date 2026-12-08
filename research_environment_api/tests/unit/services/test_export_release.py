@@ -56,7 +56,7 @@ def engine(mocker):
 
 
 @pytest.fixture
-def hold(env, engine, copies, monkeypatch):
+def hold(env, engine, bucket, copies, monkeypatch, mocker):
     """Hold mode with staff configured, and an export bucket whose copies can
     be read back by name and generation."""
     monkeypatch.setenv("MODEL_EXPORT_RELEASE_MODE", "hold_all")
@@ -64,6 +64,7 @@ def hold(env, engine, copies, monkeypatch):
     for name in (
         "MODEL_EXPORT_MAX_PENDING_PER_USER",
         "MODEL_EXPORT_USER_LIMIT_BYTES",
+        "MODEL_EXPORT_USER_LIMIT_BYTES_HELD",
         "MODEL_EXPORT_USER_LIMIT_COUNT",
         "MODEL_EXPORT_RELEASE_HOLD_SECONDS",
     ):
@@ -75,6 +76,10 @@ def hold(env, engine, copies, monkeypatch):
     )
 
     def export_bucket(name):
+        if name == bucket.name:
+            source = MagicMock()
+            source.blob.side_effect = lambda object_name: bucket.blobs[object_name]
+            return source
         assert name == EXPORT_BUCKET
         holder = MagicMock()
         holder.blob.side_effect = lambda object_name: copies.setdefault(
@@ -91,6 +96,11 @@ def hold(env, engine, copies, monkeypatch):
         return holder
 
     env.bucket.side_effect = export_bucket
+    # The copy task runs at once, as Celery's eager mode would.
+    mocker.patch(
+        "research_environment_api.background.tasks.copy_held_export.delay",
+        side_effect=lambda export_id: export_release.complete_copy(export_id),
+    )
     return env
 
 
@@ -128,17 +138,17 @@ class TestHold:
         self, hold, bucket, engine, copies, caplog_events
     ):
         result = held(bucket)
-        assert result["state"] == "pending_release"
-        assert result["code"] == "export_held"
+        assert result["state"] == "checking"
+        assert result["code"] == "export_checking"
         assert "signed_url" not in result
         (row,) = rows(engine)
         assert str(row.id) == result["export_id"]
         assert row.decision == "pending_release"
         assert row.object_generation == GENERATION and row.crc32c == "crc=="
         assert row.export_object == next(iter(copies)) and row.export_generation == 42
-        assert export._aware(row.hold_expires_at) - export._aware(
-            row.created_at
-        ) == timedelta(days=14)
+        # The hold starts when the copy is in place and the request reviewable.
+        held_for = export._aware(row.hold_expires_at) - export._aware(row.created_at)
+        assert timedelta(days=14) <= held_for < timedelta(days=14, minutes=1)
         summary = json.loads(row.check_summary)
         assert summary["payload_result"] == "no text found"
         assert summary["text_bytes"] > 0
@@ -156,7 +166,7 @@ class TestHold:
         first = held(bucket)
         again = held(bucket)
         assert again["export_id"] == first["export_id"]
-        assert again["state"] == "pending_release"
+        assert again["state"] == "pending_release" and again["code"] == "export_held"
         assert len(rows(engine)) == 1 and len(copies) == 1
 
     def test_changed_object_is_a_new_request(self, hold, bucket, engine):
@@ -181,7 +191,7 @@ class TestHold:
         self, hold, bucket, engine, monkeypatch
     ):
         size = len(safetensors_bytes())
-        monkeypatch.setenv("MODEL_EXPORT_USER_LIMIT_BYTES", str(size + 1))
+        monkeypatch.setenv("MODEL_EXPORT_USER_LIMIT_BYTES_HELD", str(size + 1))
         held(bucket, path="models/a.safetensors")
         add(bucket, "models/b.safetensors", safetensors_bytes())
         with pytest.raises(exceptions.QuotaExceededError):
@@ -194,9 +204,9 @@ class TestHold:
 
     def test_hold_is_the_default(self, hold, bucket, engine, monkeypatch):
         monkeypatch.delenv("MODEL_EXPORT_RELEASE_MODE")
-        assert held(bucket)["state"] == "pending_release"
+        assert held(bucket)["state"] == "checking"
         monkeypatch.setenv("MODEL_EXPORT_RELEASE_MODE", "automatic")
-        assert held(bucket, path="models/b.safetensors")["state"] == "pending_release"
+        assert held(bucket, path="models/b.safetensors")["state"] == "checking"
 
 
 class TestReview:
@@ -213,7 +223,7 @@ class TestReview:
 
         link = export_release.issue_link(export_id, OWNER)
         assert link["signed_url"] == "https://storage.googleapis.com/signed"
-        assert link["state"] == "released" and link["expires_in"] == 900
+        assert link["state"] == "released" and link["expires_in"] == 4 * 3600
         copy = next(iter(copies.values()))
         assert copy.signed["generation"] == 42
         actions = rows(engine, models.ExportActionRecord)
@@ -373,7 +383,7 @@ class TestExpiry:
         with Session(engine) as session, session.begin():
             row = session.query(models.ExportRecord).one()
             row.hold_expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
-        assert held(bucket, path="models/b.safetensors")["state"] == "pending_release"
+        assert held(bucket, path="models/b.safetensors")["state"] == "checking"
 
 
 class TestLinkAfterRelease:
@@ -414,3 +424,101 @@ class TestLinkAfterRelease:
         with pytest.raises(exceptions.ExportNotReleasedError) as error:
             export_release.issue_link(export_id, OWNER)
         assert error.value.extra["state"] == "pending_release"
+
+
+class TestCopyTask:
+    @pytest.fixture
+    def queued(self, hold, mocker):
+        """The copy task is queued but not run."""
+        return mocker.patch(
+            "research_environment_api.background.tasks.copy_held_export.delay"
+        )
+
+    def test_request_is_checking_until_the_copy_is_made(
+        self, queued, bucket, engine, copies
+    ):
+        result = held(bucket)
+        assert result["state"] == "checking"
+        queued.assert_called_once_with(result["export_id"])
+        assert not copies
+        mine = export_release.get_request(result["export_id"], OWNER)
+        assert mine["state"] == "checking"
+        assert held(bucket)["export_id"] == result["export_id"]  # same request
+        assert export_release.complete_copy(result["export_id"]) == "pending_release"
+        assert export_release.get_request(result["export_id"], OWNER)["state"] == (
+            "pending_release"
+        )
+        assert export_release.complete_copy(result["export_id"]) == "pending_release"
+        assert len(copies) == 1
+
+    def test_source_changed_before_the_copy(self, queued, bucket, engine):
+        result = held(bucket)
+        add(bucket, PATH, safetensors_bytes(), generation=GENERATION + 1)
+        copy_of = bucket.blobs[PATH]
+
+        def changed(*args, **kwargs):
+            from google.api_core import exceptions as google_exceptions
+
+            raise google_exceptions.PreconditionFailed("changed")
+
+        from research_environment_api.tests.unit.services.test_export_service import (
+            FakeCopy,
+        )
+
+        mocker_copy = FakeCopy.rewrite
+        FakeCopy.rewrite = changed
+        try:
+            assert export_release.complete_copy(result["export_id"]) == "refused"
+        finally:
+            FakeCopy.rewrite = mocker_copy
+        (row,) = rows(engine)
+        assert row.decision == "refused" and row.reason == "not_found"
+        view = export_release.get_request(result["export_id"], OWNER)
+        assert view["state"] == "refused" and view["error"] == "not_found"
+        assert copy_of.generation == GENERATION + 1
+
+    def test_queue_failure_refuses_the_request(self, hold, bucket, engine, mocker):
+        mocker.patch(
+            "research_environment_api.background.tasks.copy_held_export.delay",
+            side_effect=RuntimeError("broker down"),
+        )
+        with pytest.raises(exceptions.ExportUnavailableError):
+            held(bucket)
+        (row,) = rows(engine)
+        assert row.decision == "refused" and row.reason == "export_unavailable"
+
+
+class TestUnreleasedCopies:
+    def test_copies_of_denied_and_expired_requests(
+        self, hold, bucket, engine, monkeypatch, mocker
+    ):
+        denied = held(bucket, path="models/a.safetensors")["export_id"]
+        export_release.deny(STAFF, denied, "policy")
+        kept = held(bucket, path="models/b.safetensors")["export_id"]
+        export_release.release(STAFF, kept)
+        assert export_release.delete_unreleased_copies() == 0  # setting off
+        monkeypatch.setenv("MODEL_EXPORT_UNRELEASED_COPY_DAYS", "1")
+        assert export_release.delete_unreleased_copies() == 0  # too recent
+        with Session(engine) as session, session.begin():
+            for row in session.query(models.ExportRecord).all():
+                if row.reviewed_at is not None:
+                    row.reviewed_at = datetime.now(timezone.utc) - timedelta(days=2)
+        deleted = []
+        holder = core_app.config.google_cloud_storage_client.bucket(EXPORT_BUCKET)
+        mocker.patch.object(
+            core_app.config.google_cloud_storage_client,
+            "bucket",
+            return_value=holder,
+        )
+        holder.blob.side_effect = lambda name, generation=None: type(
+            "Blob", (), {"delete": lambda self: deleted.append((name, generation))}
+        )()
+        assert export_release.delete_unreleased_copies() == 1
+        assert len(deleted) == 1 and deleted[0][1] == 42
+        actions = [
+            (str(a.export_id), a.action)
+            for a in rows(engine, models.ExportActionRecord)
+        ]
+        assert (denied, "delete_copy") in actions
+        assert (kept, "delete_copy") not in actions
+        assert export_release.delete_unreleased_copies() == 0  # done once

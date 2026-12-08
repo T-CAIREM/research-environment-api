@@ -1,9 +1,9 @@
 """Exports held for staff release.
 
 With MODEL_EXPORT_RELEASE_MODE=hold_all (the default) an export that passes
-every check is not given a link: its copy is kept in the export bucket (the
-audit copy, of the exact object generation that was checked) and the record
-waits as ``pending_release``. A staff member listed in MODEL_EXPORT_STAFF
+every check is not given a link. A background task copies the exact object
+generation that was checked into the export bucket (the audit copy) while the
+record is ``checking``; then the record waits as ``pending_release``. A staff member listed in MODEL_EXPORT_STAFF
 releases or denies it; after release the requester asks for a short-lived
 link to the audit copy, and their access to the shared bucket and the source
 object's generation are checked again at that moment. A request nobody
@@ -21,7 +21,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from google.api_core import exceptions as google_exceptions
-from sqlalchemy import func
+from sqlalchemy import and_, func, or_
 
 from research_environment_api.modules.app import app
 from research_environment_api.modules.logger import logger
@@ -47,9 +47,11 @@ from research_environment_api.modules.sharing_management.exceptions import (
     NotStaffError,
     ObjectChangedError,
     SelfReleaseError,
+    SharingError,
     StaffEmailRequiredError,
 )
 
+CHECKING = "checking"
 PENDING_RELEASE = ExportDecision.PENDING_RELEASE.value
 RELEASED = ExportDecision.RELEASED.value
 DENIED = ExportDecision.DENIED.value
@@ -102,10 +104,14 @@ def _same_person(a: str, b: str) -> bool:
 # --------------------------------------------------------------------------
 
 
+def _state(decision: str) -> str:
+    return CHECKING if decision == export.PENDING else decision
+
+
 def requester_view(row) -> dict:
     view = {
         "export_id": str(row.id),
-        "state": row.decision,
+        "state": _state(row.decision),
         "filename": row.object_name.rsplit("/", 1)[-1],
         "bucket_name": row.bucket_name,
         "object_name": row.object_name,
@@ -196,15 +202,14 @@ def staff_view(session, row) -> dict:
 # --------------------------------------------------------------------------
 
 
-def held_payload(record) -> dict:
+def checking_payload(record) -> dict:
     return {
-        "state": PENDING_RELEASE,
-        "code": "export_held",
+        "state": CHECKING,
+        "code": "export_checking",
         "export_id": str(record.export_id),
         "filename": record.object_name.rsplit("/", 1)[-1],
         "size": record.size_bytes,
         "format": record.format,
-        "hold_expires_at": _iso(record.hold_expires_at),
     }
 
 
@@ -221,7 +226,17 @@ def existing_request(record, cfg) -> Optional[dict]:
                 models.ExportRecord.bucket_name == record.bucket_name,
                 models.ExportRecord.object_name == record.object_name,
                 models.ExportRecord.object_generation == record.object_generation,
-                models.ExportRecord.decision.in_([PENDING_RELEASE, RELEASED, DENIED]),
+                models.ExportRecord.id != record.export_id,
+                or_(
+                    models.ExportRecord.decision.in_(
+                        [PENDING_RELEASE, RELEASED, DENIED]
+                    ),
+                    and_(
+                        models.ExportRecord.decision == export.PENDING,
+                        models.ExportRecord.created_at
+                        >= export._stale_before(record, cfg),
+                    ),
+                ),
             )
             .order_by(models.ExportRecord.created_at.desc())
             .first()
@@ -238,20 +253,87 @@ def existing_request(record, cfg) -> Optional[dict]:
         payload["code"] = "export_released"
         return payload
     payload = requester_view(row)
-    payload["code"] = "export_held"
+    payload["code"] = (
+        "export_checking" if row.decision == export.PENDING else ("export_held")
+    )
     return payload
 
 
-def hold(record, cfg) -> dict:
-    """Store the checked request as pending_release; the response carries no
-    link."""
-    record.decision = PENDING_RELEASE
-    record.hold_expires_at = record.created_at + timedelta(
-        seconds=cfg.release_hold_seconds
-    )
+def start_copy(record, cfg) -> dict:
+    """Store the checks' outcome on the pending record and queue the audit
+    copy; the response carries no link."""
+    from research_environment_api.background import tasks
+
     export._commit_allowed(record)
+    try:
+        tasks.copy_held_export.delay(str(record.export_id))
+    except Exception as error:
+        logger.exception("Could not queue the copy of export %s", record.export_id)
+        raise ExportUnavailableError(detail=f"copy not queued: {type(error).__name__}")
+    return checking_payload(record)
+
+
+def _record_from_row(row):
+    record = export._Record(
+        export_id=row.id,
+        user_email=row.user_email,
+        bucket_name=row.bucket_name,
+        object_name=row.object_name,
+        created_at=export._aware(row.created_at),
+    )
+    for name in export._Record.COLUMNS:
+        value = getattr(row, name)
+        if isinstance(value, datetime):
+            value = export._aware(value)
+        setattr(record, name, value)
+    return record
+
+
+def complete_copy(export_id) -> str:
+    """Copy the checked object generation into the export bucket and hold the
+    request for review. The record becomes pending_release, or refused when
+    the source changed or the copy failed. Returns the record's state."""
+    with app.database_session() as session:
+        row = session.get(models.ExportRecord, _uuid(export_id))
+        if row is None:
+            return "missing"
+        session.expunge(row)
+    if row.decision != export.PENDING:
+        return _state(row.decision)
+    record = _record_from_row(row)
+    try:
+        cfg = export._load_config()
+        if not cfg.enabled:
+            raise ExportUnavailableError(detail=cfg.disabled_reason)
+        source = app.config.google_cloud_storage_client.bucket(row.bucket_name).blob(
+            row.object_name
+        )
+        source.size = row.size_bytes
+        source.crc32c = row.crc32c
+        try:
+            copy = export._copy_to_export_bucket(source, record, cfg)
+        except google_exceptions.PreconditionFailed:
+            raise NotFoundError(
+                "The file changed while it was being exported; request it again.",
+                detail="generation changed during the copy",
+            )
+        except google_exceptions.GoogleAPIError as error:
+            logger.exception("Export copy failed for %s", record.export_id)
+            raise ExportUnavailableError(detail=f"copy failed: {type(error).__name__}")
+    except SharingError as error:
+        record.decision = ExportDecision.REFUSED.value
+        record.reason = error.code
+        record.detail = (error.extra.get("detail") or error.message)[:500]
+        export._store_final(record)
+        return record.decision
+    record.export_bucket = cfg.bucket
+    record.export_object = copy.name
+    record.export_generation = copy.generation
+    record.decision = PENDING_RELEASE
+    record.hold_expires_at = _now() + timedelta(seconds=cfg.release_hold_seconds)
+    export._store_final(record)
     emit("requested", record.export_id, record.project_number)
-    return held_payload(record)
+    return record.decision
 
 
 def expire_holds() -> int:
@@ -286,6 +368,61 @@ def expire_holds() -> int:
     for export_id, project_number in expired:
         emit("expired", export_id, project_number)
     return len(expired)
+
+
+def delete_unreleased_copies() -> int:
+    """With MODEL_EXPORT_UNRELEASED_COPY_DAYS set, delete the audit copies of
+    denied and expired requests that many days after the decision; each
+    deletion is recorded. 0 keeps them (the export bucket's own lifecycle
+    applies)."""
+    try:
+        cfg = export._load_config()
+    except ExportUnavailableError:
+        return 0
+    if cfg.unreleased_copy_days <= 0 or not cfg.bucket:
+        return 0
+    before = _now() - timedelta(days=cfg.unreleased_copy_days)
+    with app.database_session() as session:
+        done = (
+            session.query(models.ExportActionRecord.export_id)
+            .filter(models.ExportActionRecord.action == ExportAction.DELETE_COPY.value)
+            .subquery()
+        )
+        rows = (
+            session.query(models.ExportRecord)
+            .filter(
+                or_(
+                    and_(
+                        models.ExportRecord.decision == DENIED,
+                        models.ExportRecord.reviewed_at <= before,
+                    ),
+                    and_(
+                        models.ExportRecord.decision == EXPIRED,
+                        models.ExportRecord.hold_expires_at <= before,
+                    ),
+                ),
+                models.ExportRecord.export_object.isnot(None),
+                models.ExportRecord.id.notin_(done.select()),
+            )
+            .limit(LIST_LIMIT)
+            .all()
+        )
+        session.expunge_all()
+    deleted = 0
+    storage_client = app.config.google_cloud_storage_client
+    for row in rows:
+        try:
+            storage_client.bucket(row.export_bucket).blob(
+                row.export_object, generation=row.export_generation
+            ).delete()
+        except google_exceptions.NotFound:
+            pass
+        except google_exceptions.GoogleAPIError:
+            logger.exception("Could not delete the copy of export %s", row.id)
+            continue
+        _record_action(row.id, ExportAction.DELETE_COPY.value, SYSTEM)
+        deleted += 1
+    return deleted
 
 
 # --------------------------------------------------------------------------
@@ -368,7 +505,10 @@ def issue_link(export_id: str, user_email: str) -> dict:
     if copy is None or (row.crc32c and copy.crc32c != row.crc32c):
         raise ExportUnavailableError(detail="audit copy missing or changed")
     filename = row.object_name.rsplit("/", 1)[-1]
-    signed_url, expires_at = export._sign(copy, filename, row.export_generation, cfg)
+    link_cfg = replace(cfg, link_expiry_seconds=cfg.held_link_seconds)
+    signed_url, expires_at = export._sign(
+        copy, filename, row.export_generation, link_cfg
+    )
     _record_action(
         row.id,
         ExportAction.LINK.value,
@@ -380,7 +520,7 @@ def issue_link(export_id: str, user_email: str) -> dict:
         "export_id": str(row.id),
         "signed_url": signed_url,
         "expires_at": _iso(expires_at),
-        "expires_in": cfg.link_expiry_seconds,
+        "expires_in": cfg.held_link_seconds,
         "filename": filename,
         "size": row.size_bytes,
         "format": row.format,

@@ -121,6 +121,7 @@ class ExportSettings(Schema):
     allowed_extensions = fields.List(fields.Str(), required=True)
     max_bytes = fields.Int(required=True)
     link_expiry_seconds = fields.Int(required=True)
+    release_mode = fields.Str()
 
 
 class ExportRequestView(Schema):

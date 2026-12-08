@@ -438,10 +438,19 @@ def export_datasets_total_usage_time():
 @shared_task
 def expire_held_exports():
     """Mark export requests held for staff release past their hold deadline
-    as expired."""
+    as expired, and delete the audit copies of denied and expired requests
+    when MODEL_EXPORT_UNRELEASED_COPY_DAYS is set."""
     from research_environment_api.modules.sharing_management import export_release
 
-    return export_release.expire_holds()
+    return export_release.expire_holds(), export_release.delete_unreleased_copies()
+
+
+@shared_task
+def copy_held_export(export_id: str):
+    """Make the audit copy of a checked export and hold it for review."""
+    from research_environment_api.modules.sharing_management import export_release
+
+    return export_release.complete_copy(export_id)
 
 
 @shared_task

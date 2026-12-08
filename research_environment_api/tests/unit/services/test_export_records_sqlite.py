@@ -57,6 +57,7 @@ def cfg(monkeypatch):
         validation_slot_wait_seconds=5,
         validator_timeout_seconds=60,
         copy_allowance_seconds=600,
+        release_mode="auto",
     )
 
 

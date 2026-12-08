@@ -990,6 +990,21 @@ class TestJoblib:
         data = (FIXTURES / "model" / "jl_l1_lr_lz4_multiblock.joblib").read_bytes()
         assert validate(".joblib", data).format == "joblib"
 
+    def test_compressed_files_beyond_the_read_limits(self):
+        data = (FIXTURES / "model" / "jl_rf_lz4.joblib").read_bytes()
+        limits = v.Limits(lz4_max_bytes=len(data) - 1)
+        error = refused(".joblib", data, NotCheckableError, limits)
+        assert (
+            error.extra["detail"]
+            == "LZ4-compressed file larger than the checks can read"
+        )
+        big = type("Reader", (), {"size": 10**9})()
+        with pytest.raises(NotCheckableError) as info:
+            v._check_stream_size(big, "gzip", v.Limits(read_budget_bytes=10**9 - 1))
+        assert info.value.extra["detail"] == (
+            "compressed file larger than the checks can read"
+        )
+
     def test_lz4_match_is_checked_before_output(self):
         block = bytes([0x0F]) + b"\x01\x00" + b"\xff" * 4000 + b"\x00"
         frame = b"\x04\x22\x4d\x18\x60\x70\x73" + struct.pack("<I", len(block)) + block
@@ -1325,3 +1340,25 @@ def test_ranged_reads_on_a_large_sparse_object():
     )
     assert reader.bytes_read < 8 * 1024 * 1024
     assert all(0 <= s <= e < size for s, e in reads)
+
+
+def test_check_summary_says_what_was_not_read():
+    small = safetensors_bytes()
+    result = v.validator_for(".safetensors").validate(v.ObjectReader.from_bytes(small))
+    assert result.summary["fully_checked"] is True
+    assert result.summary["unchecked"] == []
+    size = 16 * 1024 * 1024
+    tensors = {"w": {"dtype": "U8", "shape": [size], "data_offsets": [0, size]}}
+    data = safetensors_bytes(tensors, bytes(range(1, 256)) * (size // 255 + 1))[
+        : 8 + len(json.dumps(tensors)) + size
+    ]
+    reader = v.ObjectReader(len(data), lambda s, e: data[s : e + 1])
+    summary = v.validator_for(".safetensors").validate(reader).summary
+    assert summary["fully_checked"] is False
+    assert summary["payload_bytes"] == size
+    assert 0 < summary["payload_checked_bytes"] < size
+    assert summary["unchecked"][0].startswith("numeric payload read in part")
+    torch = (FIXTURES / "model" / "torch_state_dict.pt").read_bytes()
+    summary = v.validator_for(".pt").validate(v.ObjectReader.from_bytes(torch)).summary
+    assert "zip CRC of the tensor data members" in summary["unchecked"]
+    assert summary["fully_checked"] is False

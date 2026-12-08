@@ -423,6 +423,7 @@ class TestRecordsAndSettings:
         monkeypatch.setenv("API_CALLER_ALLOWLIST_MODE", "enforce")
         monkeypatch.setenv("API_ALLOWED_CALLERS", "portal@example.org")
         monkeypatch.setenv("MODEL_EXPORT_ALLOWED_EXTENSIONS", ".onnx,PT,.unknown")
+        monkeypatch.setenv("MODEL_EXPORT_RELEASE_MODE", "auto")
         monkeypatch.setenv("MODEL_EXPORT_MAX_BYTES", "1000")
         monkeypatch.setenv("MODEL_EXPORT_LINK_EXPIRY_SECONDS", "60")
         assert export.export_settings() == {
@@ -430,7 +431,21 @@ class TestRecordsAndSettings:
             "allowed_extensions": [".onnx", ".pt"],
             "max_bytes": 1000,
             "link_expiry_seconds": 60,
+            "release_mode": "auto",
         }
+
+    def test_held_settings(self, monkeypatch):
+        monkeypatch.setenv("MODEL_EXPORT_BUCKET", "x")
+        monkeypatch.setenv("API_CALLER_ALLOWLIST_MODE", "enforce")
+        monkeypatch.setenv("API_ALLOWED_CALLERS", "portal@example.org")
+        monkeypatch.setenv("MODEL_EXPORT_RELEASE_MODE", "hold_all")
+        monkeypatch.setenv("MODEL_EXPORT_MAX_BYTES", "1000")
+        monkeypatch.delenv("MODEL_EXPORT_MAX_BYTES_HELD", raising=False)
+        monkeypatch.delenv("MODEL_EXPORT_HELD_LINK_SECONDS", raising=False)
+        settings = export.export_settings()
+        assert settings["max_bytes"] == 100 * 1024**3
+        assert settings["link_expiry_seconds"] == 4 * 3600
+        assert settings["release_mode"] == "hold_all"
 
     def test_default_settings(self, monkeypatch):
         for name in list(__import__("os").environ):
@@ -438,7 +453,8 @@ class TestRecordsAndSettings:
                 monkeypatch.delenv(name)
         settings = export.export_settings()
         assert settings["enabled"] is False
-        assert settings["max_bytes"] == 5 * 1024**3
+        assert settings["release_mode"] == "hold_all"
+        assert settings["max_bytes"] == 100 * 1024**3
         assert len(settings["allowed_extensions"]) == 11
 
     def test_disposition_is_safe_for_odd_names(self):

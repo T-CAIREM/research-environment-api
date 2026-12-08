@@ -44,6 +44,11 @@ DEFAULT_ROW_LINES = 16
 DEFAULT_R_TABLE_ROWS = 100
 DEFAULT_MEMBER_INFLATE_MAX_BYTES = 256 * 1024**2
 DEFAULT_RELEASE_HOLD_SECONDS = 14 * 86400
+DEFAULT_MAX_BYTES_HELD = 100 * 1024**3
+DEFAULT_USER_LIMIT_BYTES_HELD = 200 * 1024**3
+DEFAULT_HELD_LINK_SECONDS = 4 * 3600
+DEFAULT_HELD_COPY_ALLOWANCE_SECONDS = 4 * 3600
+DEFAULT_UNRELEASED_COPY_DAYS = 0
 DEFAULT_MAX_PENDING_PER_USER = 5
 DEFAULT_STAFF_LINK_SECONDS = 300
 RELEASE_MODES = ("hold_all", "auto")
@@ -60,6 +65,8 @@ ZERO_ALLOWED = (
     "MODEL_EXPORT_VALIDATION_SLOTS",
     "MODEL_EXPORT_VALIDATION_SLOT_WAIT_SECONDS",
     "MODEL_EXPORT_MAX_PENDING_PER_USER",
+    "MODEL_EXPORT_USER_LIMIT_BYTES_HELD",
+    "MODEL_EXPORT_UNRELEASED_COPY_DAYS",
 )
 
 
@@ -130,11 +137,48 @@ class ExportConfig:
     max_pending_per_user: int = DEFAULT_MAX_PENDING_PER_USER
     staff: tuple = ()
     staff_link_seconds: int = DEFAULT_STAFF_LINK_SECONDS
+    max_bytes_held: int = DEFAULT_MAX_BYTES_HELD
+    user_limit_bytes_held: int = DEFAULT_USER_LIMIT_BYTES_HELD
+    held_link_seconds: int = DEFAULT_HELD_LINK_SECONDS
+    held_copy_allowance_seconds: int = DEFAULT_HELD_COPY_ALLOWANCE_SECONDS
+    unreleased_copy_days: int = DEFAULT_UNRELEASED_COPY_DAYS
 
     @property
     def holds_for_release(self) -> bool:
         """Whether an export that passes the checks waits for staff release."""
         return self.release_mode != "auto"
+
+    @property
+    def size_cap(self) -> int:
+        """Largest file accepted: MODEL_EXPORT_MAX_BYTES_HELD when exports are
+        held for release, MODEL_EXPORT_MAX_BYTES otherwise."""
+        return self.max_bytes_held if self.holds_for_release else self.max_bytes
+
+    @property
+    def user_volume_limit(self) -> int:
+        """Bytes per user per window: MODEL_EXPORT_USER_LIMIT_BYTES_HELD when
+        exports are held for release, MODEL_EXPORT_USER_LIMIT_BYTES
+        otherwise."""
+        if self.holds_for_release:
+            return self.user_limit_bytes_held
+        return self.user_limit_bytes
+
+    @property
+    def copy_seconds(self) -> int:
+        """How long a request may stay in its check and copy before its
+        pending record is treated as abandoned."""
+        if self.holds_for_release:
+            return self.held_copy_allowance_seconds
+        return self.copy_allowance_seconds
+
+    @property
+    def link_seconds(self) -> int:
+        """Lifetime of a download link."""
+        return (
+            self.held_link_seconds
+            if self.holds_for_release
+            else (self.link_expiry_seconds)
+        )
 
     @property
     def enabled(self) -> bool:
@@ -263,6 +307,20 @@ def load() -> ExportConfig:
         ),
         staff_link_seconds=_int(
             "MODEL_EXPORT_STAFF_LINK_SECONDS", DEFAULT_STAFF_LINK_SECONDS
+        ),
+        max_bytes_held=_int("MODEL_EXPORT_MAX_BYTES_HELD", DEFAULT_MAX_BYTES_HELD),
+        user_limit_bytes_held=_int(
+            "MODEL_EXPORT_USER_LIMIT_BYTES_HELD", DEFAULT_USER_LIMIT_BYTES_HELD
+        ),
+        held_link_seconds=_int(
+            "MODEL_EXPORT_HELD_LINK_SECONDS", DEFAULT_HELD_LINK_SECONDS
+        ),
+        held_copy_allowance_seconds=_int(
+            "MODEL_EXPORT_HELD_COPY_ALLOWANCE_SECONDS",
+            DEFAULT_HELD_COPY_ALLOWANCE_SECONDS,
+        ),
+        unreleased_copy_days=_int(
+            "MODEL_EXPORT_UNRELEASED_COPY_DAYS", DEFAULT_UNRELEASED_COPY_DAYS
         ),
     )
 

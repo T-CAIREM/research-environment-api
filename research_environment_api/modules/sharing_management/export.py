@@ -121,7 +121,7 @@ def quick_exportability(object_name: str, size: Optional[int]):
         return False, FormatNotAllowedError.code
     if not size or size <= 0:
         return False, SignatureMismatchError.code
-    if size > cfg.max_bytes:
+    if size > cfg.size_cap:
         return False, TooLargeError.code
     return True, None
 
@@ -133,14 +133,20 @@ def export_settings() -> dict:
         return {
             "enabled": False,
             "allowed_extensions": [],
-            "max_bytes": export_config.DEFAULT_MAX_BYTES,
+            "max_bytes": (
+                export_config.DEFAULT_MAX_BYTES_HELD
+                if export_config.release_mode() == "hold_all"
+                else export_config.DEFAULT_MAX_BYTES
+            ),
             "link_expiry_seconds": export_config.DEFAULT_LINK_EXPIRY_SECONDS,
+            "release_mode": export_config.release_mode(),
         }
     return {
         "enabled": cfg.enabled,
         "allowed_extensions": effective_extensions(cfg),
-        "max_bytes": cfg.max_bytes,
-        "link_expiry_seconds": cfg.link_expiry_seconds,
+        "max_bytes": cfg.size_cap,
+        "link_expiry_seconds": cfg.link_seconds,
+        "release_mode": cfg.release_mode,
     }
 
 
@@ -267,7 +273,7 @@ def _stale_before(record: _Record, cfg) -> datetime:
     return record.created_at - timedelta(
         seconds=cfg.validation_slot_wait_seconds
         + cfg.validator_timeout_seconds
-        + cfg.copy_allowance_seconds
+        + cfg.copy_seconds
     )
 
 
@@ -447,8 +453,8 @@ def _reserve(record: _Record, cfg: export_config.ExportConfig):
                 .one()
             )
             over_bytes = (
-                cfg.user_limit_bytes > 0
-                and used_bytes + (record.size_bytes or 0) > cfg.user_limit_bytes
+                cfg.user_volume_limit > 0
+                and used_bytes + (record.size_bytes or 0) > cfg.user_volume_limit
             )
             over_count = (
                 cfg.user_limit_count > 0 and used_count + 1 > cfg.user_limit_count
@@ -682,10 +688,10 @@ def export_object(request: entities.ExportSharedBucketObject) -> dict:
         record.format = validator.name
         if not blob.size:
             raise SignatureMismatchError("The file is empty.", detail="empty file")
-        if blob.size > cfg.max_bytes:
+        if blob.size > cfg.size_cap:
             raise TooLargeError(
                 f"The file is larger than the export limit "
-                f"({cfg.max_bytes / 1024**3:.3g} GiB)."
+                f"({cfg.size_cap / 1024**3:.3g} GiB)."
             )
         if blob.content_encoding:
             raise SignatureMismatchError(
@@ -737,17 +743,17 @@ def export_object(request: entities.ExportSharedBucketObject) -> dict:
         if result.summary is not None:
             record.check_summary = json.dumps(result.summary)
 
+        if cfg.holds_for_release:
+            # The audit copy of a held export is made by a background task;
+            # the request returns while the record is still being checked.
+            from research_environment_api.modules.sharing_management import (
+                export_release,
+            )
+
+            return export_release.start_copy(record, cfg)
+
         try:
             copy = _copy_to_export_bucket(blob, record, cfg)
-            if cfg.holds_for_release:
-                record.export_bucket = cfg.bucket
-                record.export_object = copy.name
-                record.export_generation = copy.generation
-                from research_environment_api.modules.sharing_management import (
-                    export_release,
-                )
-
-                return export_release.hold(record, cfg)
             signed_url, expires_at = _sign(
                 copy, record.object_name.rsplit("/", 1)[-1], copy.generation, cfg
             )
