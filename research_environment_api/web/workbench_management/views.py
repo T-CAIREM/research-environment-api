@@ -1,5 +1,7 @@
 from flask import request
 
+from research_environment_api.modules.logger import logger
+
 from research_environment_api.modules.workbench_management import entities, services
 from research_environment_api.web.cache import cache
 from research_environment_api.web.decorators import validate_token
@@ -84,7 +86,8 @@ def stop_workbench():
     body = request.get_json()
     workbench_stop_request = schemas.WorkbenchToggleStateRequest().load(body)
     ownership.require_workspace_owner(
-        workbench_stop_request["workspace_project_id"], workbench_stop_request["user_email"]
+        workbench_stop_request["workspace_project_id"],
+        workbench_stop_request["user_email"],
     )
     workbench_stop_entity = entities.WorkbenchToggleState(**workbench_stop_request)
     workbench_activity_id = services.schedule_workbench_stop(workbench_stop_entity)
@@ -118,7 +121,8 @@ def start_workbench():
     body = request.get_json()
     workbench_stop_request = schemas.WorkbenchToggleStateRequest().load(body)
     ownership.require_workspace_owner(
-        workbench_stop_request["workspace_project_id"], workbench_stop_request["user_email"]
+        workbench_stop_request["workspace_project_id"],
+        workbench_stop_request["user_email"],
     )
     workbench_stop_entity = entities.WorkbenchToggleState(**workbench_stop_request)
     workbench_activity_id = services.schedule_workbench_start(workbench_stop_entity)
@@ -152,7 +156,8 @@ def update_workbench():
     body = request.get_json()
     workbench_update_request = schemas.WorkbenchUpdateRequest().load(body)
     ownership.require_workspace_owner(
-        workbench_update_request["workspace_project_id"], workbench_update_request["user_email"]
+        workbench_update_request["workspace_project_id"],
+        workbench_update_request["user_email"],
     )
     workbench_update_entity = entities.WorkbenchUpdate(**workbench_update_request)
     workbench_activity_id = services.schedule_workbench_update(workbench_update_entity)
@@ -186,7 +191,8 @@ def destroy_workbench():
     body = request.get_json()
     workbench_destroy_request = schemas.WorkbenchDestroyRequest().load(body)
     ownership.require_workspace_owner(
-        workbench_destroy_request["workspace_project_id"], workbench_destroy_request["user_email"]
+        workbench_destroy_request["workspace_project_id"],
+        workbench_destroy_request["user_email"],
     )
     workbench_destroy_entity = entities.WorkbenchDestroy(**workbench_destroy_request)
     workbench_activity_id = services.schedule_workbench_destroy(
@@ -221,6 +227,12 @@ def add_collaborators():
     """
     body = request.get_json()
     collaborator_data = schemas.WorkbenchCollaboratorModificationRequest().load(body)
+    _check_collaborator_change(
+        collaborator_data.pop("user_email"),
+        collaborator_data["workspace_project_id"],
+        collaborator_data["collaborators"],
+        removing=False,
+    )
     collaborator_entity = entities.WorkbenchCollaboratorModification(
         **collaborator_data
     )
@@ -251,6 +263,12 @@ def remove_collaborators():
     """
     body = request.get_json()
     collaborator_data = schemas.WorkbenchCollaboratorModificationRequest().load(body)
+    _check_collaborator_change(
+        collaborator_data.pop("user_email"),
+        collaborator_data["workspace_project_id"],
+        collaborator_data["collaborators"],
+        removing=True,
+    )
     collaborator_entity = entities.WorkbenchCollaboratorModification(
         **collaborator_data
     )
@@ -285,8 +303,16 @@ def get_collaborators():
             application/json:
               schema: WorkbenchCollaboratorList
     """
-    get_collaborators_request = schemas.WorkbenchGetCollaboratorsRequest().load(request.args)
-    get_collaborators_entity = entities.WorkbenchGetCollaborators(**get_collaborators_request)
+    get_collaborators_request = schemas.WorkbenchGetCollaboratorsRequest().load(
+        request.args
+    )
+    _require_owner_if_named(
+        get_collaborators_request.pop("user_email"),
+        get_collaborators_request["workspace_project_id"],
+    )
+    get_collaborators_entity = entities.WorkbenchGetCollaborators(
+        **get_collaborators_request
+    )
     collaborators = services.get_workbench_collaborators(get_collaborators_entity)
     serialized_collaborators = schemas.WorkbenchCollaboratorList().dump(collaborators)
 
@@ -320,8 +346,16 @@ def get_notifications():
             application/json:
               schema: WorkbenchNotificationList
     """
-    get_notifications_request = schemas.WorkbenchNotificationRequest().load(request.args)
-    get_notifications_entity = entities.WorkbenchGetNotifications(**get_notifications_request)
+    get_notifications_request = schemas.WorkbenchNotificationRequest().load(
+        request.args
+    )
+    _require_owner_if_named(
+        get_notifications_request.pop("user_email"),
+        get_notifications_request["workspace_project_id"],
+    )
+    get_notifications_entity = entities.WorkbenchGetNotifications(
+        **get_notifications_request
+    )
     notifications = services.get_workbench_notifications(get_notifications_entity)
     serialized_notifications = schemas.WorkbenchNotificationList().dump(notifications)
 
@@ -347,6 +381,14 @@ def mark_notification_viewed():
     """
     body = request.get_json()
     notification_id = body.get("notification_id")
+    user_email = body.get("user_email")
+    if user_email:
+        workspace_project_id = services.get_collaborator_record_workspace(
+            notification_id
+        )
+        if workspace_project_id is None:
+            return {"error": "Notification not found."}, 404
+        ownership.require_workspace_owner(workspace_project_id, user_email)
 
     result = services.mark_notification_as_viewed(notification_id)
 
@@ -375,6 +417,10 @@ def clear_all_notifications():
     """
     body = request.get_json()
     clear_notifications_request = schemas.WorkbenchNotificationRequest().load(body)
+    _require_owner_if_named(
+        clear_notifications_request.pop("user_email"),
+        clear_notifications_request["workspace_project_id"],
+    )
     clear_notifications_entity = entities.WorkbenchClearNotifications(
         **clear_notifications_request
     )
@@ -407,7 +453,8 @@ def renew_rstudio_ssl_certificate():
     body = request.get_json()
     workbench_renewal_request = schemas.WorkbenchRenewSSLCertificateRequest().load(body)
     ownership.require_workspace_owner(
-        workbench_renewal_request["workspace_project_id"], workbench_renewal_request["user_email"]
+        workbench_renewal_request["workspace_project_id"],
+        workbench_renewal_request["user_email"],
     )
     workbench_renewal_entity = entities.WorkbenchRenewSSLCertificate(
         workbench_type=entities.WorkbenchType.RSTUDIO.value, **workbench_renewal_request
@@ -419,3 +466,25 @@ def renew_rstudio_ssl_certificate():
         dict(workflow_id=workbench_activity_id)
     )
     return workflow_identifier, 200
+
+
+def _require_owner_if_named(user_email, workspace_project_id):
+    """With an acting user, the user must own the workspace."""
+    if user_email:
+        ownership.require_workspace_owner(workspace_project_id, user_email)
+    else:
+        logger.warning("Collaborator request without user_email")
+
+
+def _check_collaborator_change(
+    user_email, workspace_project_id, collaborators, removing
+):
+    """The owner may add and remove collaborators; any user may remove only
+    themselves."""
+    if (
+        removing
+        and user_email
+        and [c.lower() for c in collaborators] == [user_email.lower()]
+    ):
+        return
+    _require_owner_if_named(user_email, workspace_project_id)

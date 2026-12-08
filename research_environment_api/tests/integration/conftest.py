@@ -308,6 +308,7 @@ def workspace_ownership(mocker):
     mocker.patch.object(
         ownership, "require_shared_workspace_owner", return_value=mock_workspace
     )
+    mocker.patch.object(ownership, "require_billing_account_user")
     return mocker.patch.object(
         ownership, "require_workspace_owner", return_value=mock_workspace
     )

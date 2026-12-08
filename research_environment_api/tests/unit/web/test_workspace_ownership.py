@@ -455,3 +455,202 @@ class TestWorkflowRoute:
             ).status_code
             == 404
         )
+
+
+class TestSharedWorkspaceBilling:
+    def test_owner_of_a_sharing_workspace_can_change_its_billing(
+        self, api, scheduled, mocker
+    ):
+        from research_environment_api.modules.billing_management import services
+
+        mocker.patch.object(services, "_billing_account_role_for", return_value="owner")
+        body = {"workspace_project_id": "share-owner-1", "billing_account_id": "ABC"}
+        allowed = api.post(
+            "/workspace/update_billing",
+            json={**body, "user_email": OWNER},
+            headers=AUTH,
+        )
+        assert allowed.status_code == 200
+        scheduled["billing"].assert_called_once_with("share-owner-1", "ABC")
+        refused = api.post(
+            "/workspace/update_billing",
+            json={**body, "user_email": OTHER},
+            headers=AUTH,
+        )
+        assert refused.status_code == 403
+
+
+class TestWorkspaceCreationBilling:
+    @pytest.fixture
+    def created(self, mocker):
+        from research_environment_api.modules.workspace_management import services
+
+        return {
+            "workspace": mocker.patch.object(
+                services, "create_workspace", return_value="workflow-1"
+            ),
+            "shared": mocker.patch.object(
+                services, "create_shared_workspace", return_value="workflow-2"
+            ),
+        }
+
+    @pytest.mark.parametrize(
+        "path, key, extra",
+        [
+            ("/workspace/create", "workspace", {"user_groups": []}),
+            ("/workspace/shared/create", "shared", {}),
+        ],
+    )
+    def test_needs_a_role_on_the_billing_account(
+        self, api, created, mocker, path, key, extra
+    ):
+        from research_environment_api.modules.billing_management import services
+
+        role = mocker.patch.object(
+            services, "_billing_account_role_for", return_value=None
+        )
+        body = {"user_email": OWNER, "billing_account_id": "ABC", **extra}
+        assert api.post(path, json=body, headers=AUTH).status_code == 403
+        created[key].assert_not_called()
+        # A billing account shared with the user (billing.user binding) works.
+        role.return_value = "shared_user"
+        response = api.post(path, json=body, headers=AUTH)
+        assert response.status_code in (200, 201)
+        created[key].assert_called_once()
+        assert role.call_args.args == (OWNER, "billingAccounts/ABC")
+
+
+class TestCollaboratorRoutes:
+    @pytest.fixture
+    def collab(self, mocker):
+        from research_environment_api.modules.workbench_management import services
+
+        return {
+            name: mocker.patch.object(services, name, return_value=[])
+            for name in (
+                "add_collaborators_to_workbench",
+                "remove_collaborators_from_workbench",
+                "get_workbench_collaborators",
+                "get_workbench_notifications",
+                "clear_all_notifications",
+                "mark_notification_as_viewed",
+                "get_collaborator_record_workspace",
+            )
+        }
+
+    def body(self, user_email=None, collaborators=("c@example.org",)):
+        body = {
+            "workspace_project_id": "ws-owner-1",
+            "service_account_name": "sa-1",
+            "collaborators": list(collaborators),
+        }
+        if user_email:
+            body["user_email"] = user_email
+        return body
+
+    def test_add_needs_the_owner(self, api, collab):
+        assert (
+            api.post(
+                "/workbench/collaborators", json=self.body(OTHER), headers=AUTH
+            ).status_code
+            == 403
+        )
+        collab["add_collaborators_to_workbench"].assert_not_called()
+        assert (
+            api.post(
+                "/workbench/collaborators", json=self.body(OWNER), headers=AUTH
+            ).status_code
+            == 200
+        )
+
+    def test_remove_by_owner_or_self(self, api, collab):
+        remove = collab["remove_collaborators_from_workbench"]
+        refused = api.delete(
+            "/workbench/collaborators",
+            json=self.body(OTHER, ["c@example.org"]),
+            headers=AUTH,
+        )
+        assert refused.status_code == 403
+        remove.assert_not_called()
+        leave = api.delete(
+            "/workbench/collaborators",
+            json=self.body(OTHER, [OTHER.upper()]),
+            headers=AUTH,
+        )
+        assert leave.status_code == 200
+        owner = api.delete(
+            "/workbench/collaborators",
+            json=self.body(OWNER, ["c@example.org"]),
+            headers=AUTH,
+        )
+        assert owner.status_code == 200
+        assert remove.call_count == 2
+
+    def test_without_user_email_unchanged(self, api, collab):
+        assert (
+            api.post(
+                "/workbench/collaborators", json=self.body(), headers=AUTH
+            ).status_code
+            == 200
+        )
+
+    @pytest.mark.parametrize(
+        "path", ["/workbench/collaborators", "/workbench/notifications"]
+    )
+    def test_reads_need_the_owner(self, api, collab, path):
+        query = {"workspace_project_id": "ws-owner-1", "service_account_name": "sa-1"}
+        assert (
+            api.get(
+                path, query_string={**query, "user_email": OTHER}, headers=AUTH
+            ).status_code
+            == 403
+        )
+        assert (
+            api.get(
+                path, query_string={**query, "user_email": OWNER}, headers=AUTH
+            ).status_code
+            == 200
+        )
+
+    def test_clear_notifications_needs_the_owner(self, api, collab):
+        body = {"workspace_project_id": "ws-owner-1", "service_account_name": "sa-1"}
+        assert (
+            api.delete(
+                "/workbench/notifications",
+                json={**body, "user_email": OTHER},
+                headers=AUTH,
+            ).status_code
+            == 403
+        )
+        collab["clear_all_notifications"].assert_not_called()
+
+    def test_mark_viewed_needs_the_owner_of_the_record(self, api, collab):
+        collab["get_collaborator_record_workspace"].return_value = "ws-owner-1"
+        collab["mark_notification_as_viewed"].return_value = True
+        body = {"notification_id": "0b7e6a0e-8a63-4a59-9f4e-2a8c2d3d9a11"}
+        assert (
+            api.post(
+                "/workbench/mark-notification-viewed",
+                json={**body, "user_email": OTHER},
+                headers=AUTH,
+            ).status_code
+            == 403
+        )
+        collab["mark_notification_as_viewed"].assert_not_called()
+        assert (
+            api.post(
+                "/workbench/mark-notification-viewed",
+                json={**body, "user_email": OWNER},
+                headers=AUTH,
+            ).status_code
+            == 200
+        )
+        collab["get_collaborator_record_workspace"].return_value = None
+        assert (
+            api.post(
+                "/workbench/mark-notification-viewed",
+                json={**body, "user_email": OWNER},
+                headers=AUTH,
+            ).status_code
+            == 404
+        )

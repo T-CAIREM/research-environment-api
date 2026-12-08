@@ -43,6 +43,10 @@ def create_workspace():
     """
     body = request.get_json()
     workspace_creation_request = schemas.WorkspaceCreationRequest().load(body)
+    ownership.require_billing_account_user(
+        workspace_creation_request["billing_account_id"],
+        workspace_creation_request["user_email"],
+    )
     workspace_creation_entity = entities.WorkspaceCreation(**workspace_creation_request)
 
     workbench_activity_id = services.create_workspace(workspace_creation_entity)
@@ -150,6 +154,10 @@ def create_shared_workspace():
     body = request.get_json()
     shared_workspace_creation_request = schemas.SharedWorkspaceCreationRequest().load(
         body
+    )
+    ownership.require_billing_account_user(
+        shared_workspace_creation_request["billing_account_id"],
+        shared_workspace_creation_request["user_email"],
     )
     shared_workspace_creation_entity = entities.SharedWorkspaceCreation(
         **shared_workspace_creation_request
@@ -269,7 +277,7 @@ def list_workspace_quotas(workspace_project_id: str):
     if user_email:
         ownership.require_workspace_owner(workspace_project_id, user_email)
     else:
-        logger.warning("Quota lookup without user_email; ownership not checked")
+        logger.warning("Quota lookup without user_email")
     regions = list(constants.AVAILABLE_ZONES.keys())
     workspace_list_quotas_query_entity = monitoring_entities.BaseQuotaMetricsEntity(
         workspace_project_id=workspace_project_id
@@ -325,10 +333,10 @@ def update_workspace_billing_account():
     billing_account_id = update_workspace_billing_account_request["billing_account_id"]
     user_email = update_workspace_billing_account_request.get("user_email")
     if user_email:
-        ownership.require_workspace_owner(workspace_project_id, user_email)
+        ownership.require_any_workspace_owner(workspace_project_id, user_email)
         ownership.require_billing_account_user(billing_account_id, user_email)
     else:
-        logger.warning("Billing change without user_email; ownership not checked")
+        logger.warning("Billing change without user_email")
 
     services.update_workspace_billing_account(workspace_project_id, billing_account_id)
 

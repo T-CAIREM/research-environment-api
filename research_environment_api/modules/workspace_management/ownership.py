@@ -113,6 +113,15 @@ def require_workspace_owner(project_id: str, user_email: str):
     return _require(project_id, user_email, app.config.workbenches_parent_project_id)
 
 
+def require_any_workspace_owner(project_id: str, user_email: str):
+    """Return the project if ``user_email`` owns it as a workspace or as a
+    shared workspace (sharing project), else raise."""
+    try:
+        return require_workspace_owner(project_id, user_email)
+    except WorkspaceNotFoundError:
+        return require_shared_workspace_owner(project_id, user_email)
+
+
 def require_shared_workspace_owner(project_id: str, user_email: str):
     """Return the sharing project if ``user_email`` owns it, else raise."""
     return _require(

@@ -80,11 +80,15 @@ class WorkbenchCollaboratorModificationRequest(Schema):
     service_account_name = fields.Str(required=True)
     workspace_project_id = fields.Str(required=True)
     collaborators = fields.List(fields.Email(), required=True)
+    # Optional acting user; when given, the user must own the workspace.
+    user_email = fields.Email(load_default=None)
 
 
 class WorkbenchGetCollaboratorsRequest(Schema):
     service_account_name = fields.Str(required=True)
     workspace_project_id = fields.Str(required=True)
+    # Optional acting user; when given, the user must own the workspace.
+    user_email = fields.Email(load_default=None)
 
 
 class WorkbenchCollaboratorList(Schema):
@@ -94,6 +98,8 @@ class WorkbenchCollaboratorList(Schema):
 class WorkbenchNotificationRequest(Schema):
     service_account_name = fields.Str(required=True)
     workspace_project_id = fields.Str(required=True)
+    # Optional acting user; when given, the user must own the workspace.
+    user_email = fields.Email(load_default=None)
 
 
 class WorkbenchNotification(Schema):
