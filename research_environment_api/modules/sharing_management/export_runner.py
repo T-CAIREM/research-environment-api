@@ -29,6 +29,7 @@ from research_environment_api.modules.sharing_management.exceptions import (
     NotCheckableError,
     SharingError,
     SignatureMismatchError,
+    REFUSAL_REASONS,
     ValidatorFailedError,
 )
 
@@ -79,11 +80,21 @@ def _child(conn, extension: str, size: int, limits: dict, memory_bytes: int):
         result = validator.validate(reader, export_validators.Limits(**limits))
         conn.send(("result", result.format, result.content_check))
     except SharingError as error:
-        conn.send(("refused", error.code, error.message, error.extra.get("detail")))
+        conn.send(
+            (
+                "refused",
+                error.code,
+                error.message,
+                error.extra.get("detail"),
+                error.extra.get("reason"),
+            )
+        )
     except MemoryError:
         conn.send(("failed", OUT_OF_MEMORY))
     except Exception as error:  # anything else is a refusal, never a pass
-        conn.send(("refused", ContentRefusedError.code, None, type(error).__name__))
+        conn.send(
+            ("refused", ContentRefusedError.code, None, type(error).__name__, None)
+        )
     finally:
         conn.close()
 
@@ -187,12 +198,12 @@ def run_validator(
                 parent.send(("data", data[0] if kind == "read" else data))
             elif kind == "result" and len(message) == 3:
                 return export_validators.ValidationResult(message[1], message[2])
-            elif kind == "refused" and len(message) == 4:
-                _, code, text, detail = message
+            elif kind == "refused" and len(message) == 5:
+                _, code, text, detail, reason = message
                 error_class = _ERRORS.get(code, ContentRefusedError)
-                raise error_class(text, detail=detail) if text else error_class(
-                    detail=detail
-                )
+                if reason not in REFUSAL_REASONS:
+                    reason = None
+                raise error_class(text or None, detail=detail, reason=reason)
             elif kind == "failed" and message[1:] == (OUT_OF_MEMORY,):
                 raise ValidatorFailedError(detail=OUT_OF_MEMORY)
             else:

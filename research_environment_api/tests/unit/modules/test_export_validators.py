@@ -141,6 +141,34 @@ def test_extra_types_do_not_replace_built_ins():
     assert validate(".gguf", gguf_bytes(), limits)
 
 
+@pytest.mark.parametrize(
+    "extension, data, reason",
+    [
+        (".pkl", CSV, "not_a_model_layout"),
+        (".joblib", gzip.compress(CSV), "not_a_model_layout"),
+        (".safetensors", b"\x00" * 64, "not_a_model_layout"),
+        (".pkl", pickle.dumps([[1, 2], [3, 4]], protocol=4), "data_not_model"),
+    ],
+)
+def test_refusals_carry_a_reason(extension, data, reason):
+    error = refused(extension, data)
+    assert error.extra["reason"] == reason
+
+
+def test_text_refusals_carry_their_reason():
+    tensors = {"t": {"dtype": "U8", "shape": [4096], "data_offsets": [0, 4096]}}
+    error = refused(".safetensors", safetensors_bytes(tensors, CSV[:4096]))
+    assert error.extra["reason"] == "text_in_weights"
+    lines = CSV.decode().splitlines()[:200]
+    meta = {"w": {"dtype": "F32", "shape": [4], "data_offsets": [0, 16]}}
+    meta["__metadata__"] = {"notes": "\n".join(lines)}
+    error = refused(".safetensors", safetensors_bytes(meta, noise(16)))
+    assert error.extra["reason"] == "rows_of_text"
+    meta["__metadata__"] = {"notes": "x" * (LIMITS.text_budget("safetensors") + 1)}
+    error = refused(".safetensors", safetensors_bytes(meta, noise(16)))
+    assert error.extra["reason"] == "too_much_text"
+
+
 # --------------------------------------------------------------------------
 # Stand-in modules
 # --------------------------------------------------------------------------
@@ -1089,7 +1117,8 @@ class TestRds:
         )
         root = i32(19 | OBJ | ATTR) + i32(3) + body + names
         error = refused(".rds", rds(root), ContentRefusedError)
-        assert "fit$model <- NULL" in error.extra["detail"]
+        assert "butcher::butcher(fit)" in error.extra["detail"]
+        assert error.extra["reason"] == "keeps_training_data"
 
     def test_equal_length_vectors_anywhere(self):
         n = v.Limits().r_table_rows

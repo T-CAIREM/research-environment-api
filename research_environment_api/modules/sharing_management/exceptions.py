@@ -1,16 +1,35 @@
 """Refusals of the sharing endpoints, each with a stable code the portal can
-show and the HTTP status it maps to."""
+show and the HTTP status it maps to.
+
+Refusals of a file by the export checks also carry ``reason``, one of
+REFUSAL_REASONS, so the portal can tell the user what to change."""
 
 from typing import Optional
+
+
+# Why a file was refused, for the user: what to change in an honest export.
+REFUSAL_REASONS = (
+    "keeps_training_data",  # the model carries its training data
+    "data_not_model",  # the file is a data table, array or container
+    "too_much_text",  # more text than a model file of the format carries
+    "rows_of_text",  # the file's text holds rows of values
+    "text_in_weights",  # tensor or array data holds text
+    "not_a_model_layout",  # the file does not have its format's structure
+    "unsupported_layout",  # a variant of the format the checks do not read
+    "check_did_not_finish",  # the check ran out of time or memory
+)
 
 
 class SharingError(Exception):
     code = "sharing_error"
     status = 400
     default_message = "The request was refused."
+    default_reason: Optional[str] = None
 
     def __init__(self, message: Optional[str] = None, **extra):
         self.message = message or self.default_message
+        if self.default_reason and not extra.get("reason"):
+            extra["reason"] = self.default_reason
         self.extra = extra
         super().__init__(self.message)
 
@@ -52,6 +71,7 @@ class SignatureMismatchError(SharingError):
     code = "signature_mismatch"
     status = 422
     default_message = "The file's content does not match its type."
+    default_reason = "not_a_model_layout"
 
 
 class ContentRefusedError(SharingError):
@@ -60,6 +80,7 @@ class ContentRefusedError(SharingError):
     default_message = (
         "This file looks like data rather than a model and cannot be exported."
     )
+    default_reason = "not_a_model_layout"
 
 
 class TooLargeError(SharingError):
@@ -94,6 +115,7 @@ class NotCheckableError(SharingError):
     code = "not_checkable"
     status = 422
     default_message = "This file could not be checked for export."
+    default_reason = "unsupported_layout"
 
 
 class ValidatorFailedError(NotCheckableError):
@@ -102,6 +124,7 @@ class ValidatorFailedError(NotCheckableError):
     record stores ``record_reason`` so these can be counted per user."""
 
     record_reason = "validator_failed"
+    default_reason = "check_did_not_finish"
 
 
 class ValidationFailuresExceededError(SharingError):

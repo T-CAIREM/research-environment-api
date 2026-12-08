@@ -111,6 +111,27 @@ def test_export_refusals(api, mocker, export_module, error, status):
     assert "detail" not in body
 
 
+@pytest.mark.parametrize(
+    "error, reason",
+    [
+        (
+            exceptions.ContentRefusedError(reason="keeps_training_data"),
+            "keeps_training_data",
+        ),
+        (exceptions.SignatureMismatchError(), "not_a_model_layout"),
+        (exceptions.NotCheckableError(), "unsupported_layout"),
+        (exceptions.ValidatorFailedError(), "check_did_not_finish"),
+    ],
+)
+def test_file_refusals_carry_a_reason(api, mocker, export_module, error, reason):
+    error.extra.update(detail="internal detail", export_id="id-3")
+    mocker.patch.object(export_module, "export_object", side_effect=error)
+    body = api.post("/sharing/bucket/export", json=BODY, headers=AUTH).get_json()
+    assert body["reason"] == reason
+    assert body["reason"] in exceptions.REFUSAL_REASONS
+    assert "detail" not in body
+
+
 def test_quota_refusal_sets_retry_after(api, mocker, export_module):
     mocker.patch.object(
         export_module,

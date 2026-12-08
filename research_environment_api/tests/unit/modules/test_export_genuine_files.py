@@ -106,6 +106,20 @@ def test_isolated_run_matches(name):
     assert result.content_check == v.ContentCheck.PASSED
 
 
+def test_isolated_run_keeps_the_reason():
+    data = (FIXTURES / "data" / "model_plus_df.joblib").read_bytes()
+    with pytest.raises(SharingError) as refusal:
+        export_runner.run_validator(
+            ".joblib",
+            len(data),
+            lambda s, e: data[s : e + 1],
+            v.Limits(),
+            768 * 1024**2,
+            60,
+        )
+    assert refusal.value.extra["reason"] == "keeps_training_data"
+
+
 # --------------------------------------------------------------------------
 # Tier 2: generated with the libraries that are installed
 # --------------------------------------------------------------------------

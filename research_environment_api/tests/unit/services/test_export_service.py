@@ -741,11 +741,28 @@ class TestRunnerFailures:
         assert connection.sent == [("failed", "check ran out of memory")]
 
     def test_refusal_raised_by_the_validator_keeps_its_class(self, child):
-        call, *_ = child([("refused", "not_checkable", None, "unsupported variant")])
+        call, *_ = child(
+            [("refused", "not_checkable", None, "unsupported variant", None)]
+        )
         with pytest.raises(exceptions.NotCheckableError) as info:
             call()
         assert not isinstance(info.value, exceptions.ValidatorFailedError)
         assert info.value.extra["detail"] == "unsupported variant"
+        assert info.value.extra["reason"] == "unsupported_layout"
+
+    def test_refusal_keeps_its_reason(self, child):
+        call, *_ = child(
+            [("refused", "content_refused", None, "d", "keeps_training_data")]
+        )
+        with pytest.raises(exceptions.ContentRefusedError) as info:
+            call()
+        assert info.value.extra["reason"] == "keeps_training_data"
+
+    def test_unknown_reason_is_not_passed_on(self, child):
+        call, *_ = child([("refused", "content_refused", None, "d", "made_up")])
+        with pytest.raises(exceptions.ContentRefusedError) as info:
+            call()
+        assert info.value.extra["reason"] == "not_a_model_layout"
 
     def test_result(self, child):
         call, connection, _process, reads = child(

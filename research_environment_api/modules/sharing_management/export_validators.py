@@ -215,19 +215,31 @@ class Limits:
         return dict(self.text_budgets).get(fmt, self.text_budget_bytes)
 
 
+# Stable reasons sent with a refusal (REFUSAL_REASONS in exceptions.py).
+KEEPS_TRAINING_DATA = "keeps_training_data"
+DATA_NOT_MODEL = "data_not_model"
+TOO_MUCH_TEXT = "too_much_text"
+ROWS_OF_TEXT = "rows_of_text"
+TEXT_IN_WEIGHTS = "text_in_weights"
+NOT_A_MODEL_LAYOUT = "not_a_model_layout"
+UNSUPPORTED_LAYOUT = "unsupported_layout"
+
+
 def _mismatch(validator, detail: str) -> SignatureMismatchError:
     name = getattr(validator, "name", str(validator))
     return SignatureMismatchError(
-        f"The file is not a valid {name} file.", detail=detail
+        f"The file is not a valid {name} file.",
+        detail=detail,
+        reason=NOT_A_MODEL_LAYOUT,
     )
 
 
-def _refuse(detail: str) -> ContentRefusedError:
-    return ContentRefusedError(detail=detail)
+def _refuse(detail: str, reason: str) -> ContentRefusedError:
+    return ContentRefusedError(detail=detail, reason=reason)
 
 
 def _limit(detail: str) -> NotCheckableError:
-    return NotCheckableError(detail=detail)
+    return NotCheckableError(detail=detail, reason=UNSUPPORTED_LAYOUT)
 
 
 # --------------------------------------------------------------------------
@@ -958,7 +970,7 @@ class Ledger:
 
     def reserve(self, n: int, what: str):
         if self.text_bytes + n > self.budget:
-            raise _refuse(f"too much text in the file ({what})")
+            raise _refuse(f"too much text in the file ({what})", TOO_MUCH_TEXT)
 
     def text(self, value, what: str):
         """Charge a text value; a value already charged adds nothing."""
@@ -996,7 +1008,7 @@ class Ledger:
         if not self.values:
             return
         if has_rows("\n".join(self.values), self.limits.row_lines):
-            raise _refuse("rows of values found in the text of the file")
+            raise _refuse("rows of values found in the text of the file", ROWS_OF_TEXT)
 
     # -- numeric payload ----------------------------------------------------
 
@@ -1016,7 +1028,7 @@ class Ledger:
     def _check_window(self, window: bytes, what: str):
         self.windows_checked += 1
         if is_text_like(window):
-            raise _refuse(f"text found in the {what}")
+            raise _refuse(f"text found in the {what}", TEXT_IN_WEIGHTS)
 
     def payload_bytes(self, data: bytes, what: str):
         """Check payload held in memory for text."""
@@ -1383,7 +1395,7 @@ def charge_lightgbm_text(ledger: "Ledger", text: str):
         key, sep, value = line.partition("=")
         if sep and key in _LGB_NUMERIC_KEYS:
             if not _LGB_NUMBERS.match(value):
-                raise _refuse("LightGBM model text does not parse")
+                raise _refuse("LightGBM model text does not parse", NOT_A_MODEL_LAYOUT)
             continue
         if line:
             ledger.text(line, "model text")
@@ -1500,7 +1512,7 @@ def walk_pickle(
                 source, start = pending.location
                 data = source.read_exact(start, pending.length)
             if data is None:
-                raise _refuse("too much text in the file (string array)")
+                raise _refuse("too much text in the file (string array)", TOO_MUCH_TEXT)
             ledger.text(_string_array_text(data, descr), "string array")
         pending = None
 
@@ -1521,7 +1533,7 @@ def walk_pickle(
         code = stream.read(1)
         op = pickletools.code2op.get(code.decode("latin-1"))
         if op is None:
-            raise _refuse("not a pickle stream")
+            raise _refuse("not a pickle stream", NOT_A_MODEL_LAYOUT)
         walk.opcodes += 1
         if walk.opcodes > limits.max_opcodes:
             raise _limit("too many pickle opcodes to check")
@@ -1529,7 +1541,10 @@ def walk_pickle(
             raise _limit("pickle nested too deeply to check")
         name = op.name
         if name in _REFUSED_OPS:
-            raise _refuse(f"pickle opcode {name} refers to data outside the file")
+            raise _refuse(
+                f"pickle opcode {name} refers to data outside the file",
+                NOT_A_MODEL_LAYOUT,
+            )
         value = None
         symbol = None
         arg = op.arg
@@ -1560,7 +1575,7 @@ def walk_pickle(
                 fmt, width = _LENGTH_FORMATS[arg.n]
                 (length,) = struct.unpack(fmt, stream.read(width))
                 if length < 0:
-                    raise _refuse("negative pickle length")
+                    raise _refuse("negative pickle length", NOT_A_MODEL_LAYOUT)
                 if name in _STRING_OPS:
                     owner = builder()
                     if (
@@ -1907,7 +1922,7 @@ def _read_joblib_array(stream, wrapper, walk, limits, ledger):
     if wrapper.get("alignment") is not None:
         (padding,) = stream.read(1)
         if padding and stream.read(padding) != b"\xff" * padding:
-            raise _refuse("joblib array padding holds data")
+            raise _refuse("joblib array padding holds data", NOT_A_MODEL_LAYOUT)
     count = 1
     for d in shape:
         count *= d
@@ -1927,12 +1942,13 @@ def judge_pickle_walk(walk: PickleWalk, limits: Limits, require_complete: bool):
     if walk.root_class and walk.root_class.startswith(
         TABLE_PREFIXES + DATA_CONTAINER_PREFIXES
     ):
-        raise _refuse(f"top-level object is {walk.root_class}")
+        raise _refuse(f"top-level object is {walk.root_class}", DATA_NOT_MODEL)
     if walk.table_global:
-        raise _refuse(f"holds a data table ({walk.table_global})")
+        raise _refuse(f"holds a data table ({walk.table_global})", KEEPS_TRAINING_DATA)
     if walk.bundled_table:
         raise _refuse(
-            f"holds a table-shaped array {list(walk.bundled_table)} beside the model"
+            f"holds a table-shaped array {list(walk.bundled_table)} beside the model",
+            KEEPS_TRAINING_DATA,
         )
     shape = walk.root_tensor_shape
     if (
@@ -1942,11 +1958,13 @@ def judge_pickle_walk(walk: PickleWalk, limits: Limits, require_complete: bool):
         and shape[0] >= TABLE_ROWS
         and walk.root_tensor_storage not in WEIGHT_STORAGES
     ):
-        raise _refuse(f"top-level tensor has the shape of a table {list(shape)}")
+        raise _refuse(
+            f"top-level tensor has the shape of a table {list(shape)}", DATA_NOT_MODEL
+        )
     if walk.model_global is None:
         if walk.root_plain:
-            raise _refuse("plain data (no model class referenced)")
-        raise _refuse("no class from a recognised model library")
+            raise _refuse("plain data (no model class referenced)", DATA_NOT_MODEL)
+        raise _refuse("no class from a recognised model library", DATA_NOT_MODEL)
     if require_complete and not walk.complete:
         raise _limit("pickle could not be read to the end")
     return ContentCheck.PASSED
@@ -3943,11 +3961,11 @@ class Hdf5Validator(Validator):
         walk.walk()
         names = set(walk.root_attributes)
         if walk.attribute_names & self.PANDAS_ATTRIBUTES:
-            raise _refuse("pandas table store")
+            raise _refuse("pandas table store", DATA_NOT_MODEL)
         if not (names & self.KERAS_ATTRIBUTES) and not self.KERAS3_LINKS <= set(
             walk.root_links
         ):
-            raise _refuse("no Keras model found")
+            raise _refuse("no Keras model found", DATA_NOT_MODEL)
 
 
 class KerasValidator(Validator):
@@ -4081,7 +4099,9 @@ class PytorchValidator(Validator):
             if rest == "data.pkl":
                 judge_pickle_walk(walk, limits, require_complete=True)
             elif walk.table_global:
-                raise _refuse(f"holds a data table ({walk.table_global})")
+                raise _refuse(
+                    f"holds a data table ({walk.table_global})", KEEPS_TRAINING_DATA
+                )
             folder = _TORCH_PICKLES.get(rest)
             for key, value in walk.storages.items():
                 if folder:
@@ -4187,9 +4207,9 @@ class _Unsupported(Exception):
 DATA_FRAME_CLASSES = {"data.frame", "tbl_df", "tbl", "data.table"}
 R_STRIP_HINT = (
     "fitted R models commonly keep their training data; remove it before "
-    "export (for example fit$model <- NULL, fit$data <- NULL, fit$y <- NULL, "
-    "fit$residuals <- NULL, fit$fitted.values <- NULL, fit$effects <- NULL, "
-    "fit$qr$qr <- NULL, or butcher::butcher(fit))"
+    "export with butcher::butcher(fit), or by removing the components that "
+    "hold it (fit$model, fit$data, fit$y, fit$residuals, fit$fitted.values, "
+    "fit$effects, fit$qr$qr)"
 )
 
 
@@ -4355,7 +4375,9 @@ class _XdrWalker:
             longest = max(lengths)
             if longest >= self.limits.r_table_rows and lengths.count(longest) >= 2:
                 raise _refuse(
-                    "a list of equal-length vectors (data frame shape); " + R_STRIP_HINT
+                    "a list of equal-length vectors (data frame shape); "
+                    + R_STRIP_HINT,
+                    KEEPS_TRAINING_DATA,
                 )
         return sxp, attrs, n
 
@@ -4484,7 +4506,7 @@ def _refuse_if_data_frame(attrs: dict):
     classes = _classes(attrs) & DATA_FRAME_CLASSES
     if classes or "row.names" in attrs:
         label = ", ".join(sorted(classes)) or "data frame"
-        raise _refuse(f"holds a {label}; " + R_STRIP_HINT)
+        raise _refuse(f"holds a {label}; " + R_STRIP_HINT, KEEPS_TRAINING_DATA)
 
 
 def judge_rds(stream, limits: Limits, ledger: Ledger):
@@ -4507,21 +4529,21 @@ def judge_rds(stream, limits: Limits, ledger: Ledger):
         flags = walker.int()
         sxp, _, has_attr, _ = walker.parse(flags)
         if sxp in walker.ATOMIC_TYPES or sxp == walker.ALTREP:
-            raise _refuse("top-level object is a plain vector")
+            raise _refuse("top-level object is a plain vector", DATA_NOT_MODEL)
         _type, attrs, _n = walker.item(flags=flags)
         attrs = attrs or {}
         if "dim" in attrs:
-            raise _refuse("top-level object is a matrix or array")
+            raise _refuse("top-level object is a matrix or array", DATA_NOT_MODEL)
         if not _classes(attrs):
-            raise _refuse("top-level object has no class attribute")
+            raise _refuse("top-level object has no class attribute", DATA_NOT_MODEL)
         if not stream.at_end():
-            raise _refuse("bytes after the end of the R object")
+            raise _refuse("bytes after the end of the R object", NOT_A_MODEL_LAYOUT)
     except Truncated:
         raise _limit("R object could not be read to the end")
     except _Unsupported:
         raise _limit("R object uses a form that cannot be checked")
     except DECOMPRESSION_ERRORS:
-        raise _refuse("compressed stream is damaged")
+        raise _refuse("compressed stream is damaged", NOT_A_MODEL_LAYOUT)
     return ContentCheck.PASSED
 
 
