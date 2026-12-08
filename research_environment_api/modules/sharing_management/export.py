@@ -36,6 +36,7 @@ from google.api_core import exceptions as google_exceptions
 from sqlalchemy import and_, func, or_, text
 
 from research_environment_api.modules.app import app
+from research_environment_api.modules.identities import identity_key
 from research_environment_api.modules.logger import logger
 from research_environment_api.modules.sharing_management import (
     access,
@@ -130,16 +131,13 @@ def export_settings() -> dict:
     try:
         cfg = _load_config()
     except ExportUnavailableError:
+        # Settings that do not load: export is off and nothing is offered.
         return {
             "enabled": False,
             "allowed_extensions": [],
-            "max_bytes": (
-                export_config.DEFAULT_MAX_BYTES_HELD
-                if export_config.release_mode() == "hold_all"
-                else export_config.DEFAULT_MAX_BYTES
-            ),
-            "link_expiry_seconds": export_config.DEFAULT_LINK_EXPIRY_SECONDS,
-            "release_mode": export_config.release_mode(),
+            "max_bytes": 0,
+            "link_expiry_seconds": 0,
+            "release_mode": None,
         }
     return {
         "enabled": cfg.enabled,
@@ -414,12 +412,24 @@ def _aware(moment: datetime) -> datetime:
 def _reserve(record: _Record, cfg: export_config.ExportConfig):
     """Check the per-user limit and, if it allows the request, insert the
     record as pending so concurrent requests by the same user see it.
-    Serialised per user with a transaction-level advisory lock."""
+    Serialised per user with a transaction-level advisory lock. While exports
+    are held, a request of the same user for the same object generation that
+    is being checked, held, released or denied is returned instead (nothing
+    is inserted)."""
     window_start = _window_start(record, cfg)
     with app.database_session() as session:
         with session.begin():
             # Locks in a fixed order (user, then bucket): no deadlocks.
-            _lock(session, f"model_export:{record.user_email}")
+            _lock(session, f"model_export:{identity_key(record.user_email)}")
+            if cfg.holds_for_release:
+                from research_environment_api.modules.sharing_management import (
+                    export_release,
+                )
+
+                existing = export_release.matching_request(session, record, cfg)
+                if existing is not None:
+                    session.expunge(existing)
+                    return existing
             if cfg.bucket_limit_bytes > 0:
                 _lock(session, f"model_export_bucket:{record.bucket_name}")
                 bucket_bytes = (
@@ -493,6 +503,7 @@ def _reserve(record: _Record, cfg: export_config.ExportConfig):
             for name, value in record.columns().items():
                 setattr(row, name, value)
             session.add(row)
+    return None
 
 
 # --------------------------------------------------------------------------
@@ -590,23 +601,31 @@ def _reissue(previous, record: _Record, cfg) -> Optional[dict]:
     return _payload(record, signed_url, cfg)
 
 
-def _copy_to_export_bucket(source_blob, record: _Record, cfg) -> object:
-    storage_client = app.config.google_cloud_storage_client
-    export_bucket = storage_client.bucket(cfg.bucket)
+def copy_name(record: _Record) -> str:
+    """The audit copy's object name: fixed by the record, so a repeated copy
+    of the same request names the same object."""
     filename = record.object_name.rsplit("/", 1)[-1]
     day = record.created_at.strftime("%Y/%m/%d")
-    destination = export_bucket.blob(
-        f"{EXPORT_PREFIX}/{day}/{record.export_id}/{filename}"
-    )
-    destination.content_type = "application/octet-stream"
-    destination.metadata = {
+    return f"{EXPORT_PREFIX}/{day}/{record.export_id}/{filename}"
+
+
+def copy_metadata(record: _Record) -> dict:
+    """Object metadata of the audit copy: identifiers only (the record holds
+    the requester and the source)."""
+    return {
         "export_id": str(record.export_id),
-        "user_email": record.user_email,
-        "source_bucket": record.bucket_name,
-        "source_object": record.object_name,
         "source_generation": str(record.object_generation),
+        "source_crc32c": record.crc32c or "",
         "format": record.format or "",
     }
+
+
+def _copy_to_export_bucket(source_blob, record: _Record, cfg) -> object:
+    storage_client = app.config.google_cloud_storage_client
+    export_bucket = storage_client.bucket(record.export_bucket or cfg.bucket)
+    destination = export_bucket.blob(copy_name(record))
+    destination.content_type = "application/octet-stream"
+    destination.metadata = copy_metadata(record)
     token = None
     while True:
         # Large or cross-region copies take several calls.
@@ -708,7 +727,7 @@ def export_object(request: entities.ExportSharedBucketObject) -> dict:
 
             existing = export_release.existing_request(record, cfg)
             if existing is not None:
-                return existing
+                return export_release.existing_payload(existing)
             previous = None
         if previous is not None:
             payload = _reissue(previous, record, cfg)
@@ -729,14 +748,20 @@ def export_object(request: entities.ExportSharedBucketObject) -> dict:
             cfg.validation_slot_wait_seconds,
             cfg.validation_lock_dir,
         ):
-            _reserve(record, cfg)
+            existing = _reserve(record, cfg)
+            if existing is not None:
+                from research_environment_api.modules.sharing_management import (
+                    export_release,
+                )
+
+                return export_release.existing_payload(existing)
             result = export_runner.run_validator(
                 record.extension,
                 blob.size,
                 _read_range_for(blob, blob.generation),
                 export_config.validator_limits(cfg),
                 cfg.validator_memory_bytes,
-                cfg.validator_timeout_seconds,
+                cfg.validation_timeout_seconds,
                 isolate=cfg.validator_isolation,
             )
         record.content_check = result.content_check
@@ -774,6 +799,9 @@ def export_object(request: entities.ExportSharedBucketObject) -> dict:
         _commit_allowed(record)
         return _payload(record, signed_url, cfg)
     except SharingError as error:
+        if getattr(error, "about_an_earlier_request", False):
+            # Answered from an existing record: no new record.
+            raise
         record.decision = ExportDecision.REFUSED.value
         record.reason = getattr(error, "record_reason", error.code)
         record.detail = (error.extra.pop("detail", None) or error.message)[:500]

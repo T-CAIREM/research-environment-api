@@ -74,6 +74,7 @@ class ExportRecord(Base):
     reviewed_by: Mapped[Optional[str]] = mapped_column(String(), nullable=True)
     deny_reason: Mapped[Optional[str]] = mapped_column(String(), nullable=True)
     review_note: Mapped[Optional[str]] = mapped_column(String(), nullable=True)
+    deny_note: Mapped[Optional[str]] = mapped_column(String(), nullable=True)
 
 
 class ExportActionRecord(Base):

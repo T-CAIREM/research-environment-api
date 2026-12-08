@@ -146,8 +146,12 @@ class TooManyPendingError(SharingError):
 
 
 class ExportDeniedError(SharingError):
+    """A request for a file version a reviewer already denied; ``export_id``
+    is the denied request's."""
+
     code = "export_denied"
-    status = 403
+    status = 409
+    about_an_earlier_request = True
     default_message = (
         "This version of the file was refused by a reviewer; change the file "
         "and request again."
@@ -172,6 +176,18 @@ class NotPendingError(SharingError):
     code = "not_pending"
     status = 409
     default_message = "This export request is not waiting for review."
+
+
+class NotInspectableError(SharingError):
+    code = "not_inspectable"
+    status = 409
+    default_message = "Only requests waiting for review or released can be inspected."
+
+
+class CopyDeletedError(SharingError):
+    code = "copy_deleted"
+    status = 410
+    default_message = "The checked copy of this file no longer exists."
 
 
 class SelfReleaseError(SharingError):

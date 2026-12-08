@@ -27,6 +27,7 @@ COLUMNS = (
     ("reviewed_by", sa.String()),
     ("deny_reason", sa.String()),
     ("review_note", sa.String()),
+    ("deny_note", sa.String()),
 )
 
 
