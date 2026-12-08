@@ -8,7 +8,15 @@ that copy. The bytes checked, the bytes kept and the bytes downloaded are the
 same object version.
 
 Every request that passes body validation leaves one record (database row and
-one JSON log line), allowed or refused.
+one JSON log line). A link is returned only after its record is committed.
+
+A repeat request for the same user, object and generation inside the limit
+window returns a fresh link for the copy already made, without counting
+against the volume limits again (decision "reissued").
+
+Limits per window (MODEL_EXPORT_USER_LIMIT_WINDOW_SECONDS): volume and count
+of exports per user, volume per source bucket (optional), and refused
+requests per user.
 """
 
 import json
@@ -30,6 +38,7 @@ from research_environment_api.modules.sharing_management import (
     access,
     entities,
     export_config,
+    export_runner,
     export_validators,
     models,
 )
@@ -129,6 +138,7 @@ class _Record:
     content_check: Optional[str] = None
     export_bucket: Optional[str] = None
     export_object: Optional[str] = None
+    export_generation: Optional[int] = None
     link_expires_at: Optional[datetime] = None
 
     COLUMNS = (
@@ -150,6 +160,7 @@ class _Record:
         "content_check",
         "export_bucket",
         "export_object",
+        "export_generation",
         "link_expires_at",
     )
 
@@ -170,8 +181,19 @@ class _Record:
 # --------------------------------------------------------------------------
 
 
-def _store_final(record: _Record):
-    """Insert or update the record's row, then log it."""
+REISSUED = "reissued"
+# Refusals that do not count towards the per-user refusal budget: limits and
+# the service's own unavailability.
+UNCOUNTED_REFUSALS = ("quota_exceeded", "export_unavailable")
+
+
+class RecordNotStoredError(Exception):
+    pass
+
+
+def _store_final(record: _Record, required: bool = False):
+    """Insert or update the record's row, then log it. With ``required`` a
+    failed write raises RecordNotStoredError and nothing is logged as done."""
     try:
         with app.database_session() as session:
             with session.begin():
@@ -184,22 +206,106 @@ def _store_final(record: _Record):
                 for name, value in record.columns().items():
                     setattr(row, name, value)
     except Exception:
-        # The log line below still records the request.
         logger.exception("Could not store export record %s", record.export_id)
+        if required:
+            raise RecordNotStoredError
     export_log.info(json.dumps(record.log_payload(), default=str))
+
+
+def _window_start(record: _Record, cfg) -> datetime:
+    return record.created_at - timedelta(seconds=cfg.user_limit_window_seconds)
+
+
+def _check_refusal_budget(record: _Record, cfg):
+    if cfg.user_refusal_limit <= 0:
+        return
+    with app.database_session() as session:
+        refusals = (
+            session.query(func.count(models.ExportRecord.id))
+            .filter(
+                models.ExportRecord.user_email == record.user_email,
+                models.ExportRecord.decision == ExportDecision.REFUSED.value,
+                ~models.ExportRecord.reason.in_(UNCOUNTED_REFUSALS),
+                models.ExportRecord.created_at >= _window_start(record, cfg),
+            )
+            .scalar()
+        )
+    if refusals >= cfg.user_refusal_limit:
+        raise QuotaExceededError(
+            "Too many refused export requests; try again later.",
+            detail=f"refusal budget: {refusals} refused in the window",
+            retry_after_seconds=cfg.user_limit_window_seconds,
+        )
+
+
+def _previous_export(record: _Record, cfg):
+    """The latest allowed or reissued export of the same object version by the
+    same user inside the window, and whether one is still in progress."""
+    with app.database_session() as session:
+        rows = (
+            session.query(models.ExportRecord)
+            .filter(
+                models.ExportRecord.user_email == record.user_email,
+                models.ExportRecord.bucket_name == record.bucket_name,
+                models.ExportRecord.object_name == record.object_name,
+                models.ExportRecord.object_generation == record.object_generation,
+                models.ExportRecord.decision.in_(
+                    [ExportDecision.ALLOWED.value, REISSUED, PENDING]
+                ),
+                models.ExportRecord.created_at >= _window_start(record, cfg),
+            )
+            .order_by(models.ExportRecord.created_at.desc())
+            .all()
+        )
+        session.expunge_all()
+    done = next(
+        (
+            r
+            for r in rows
+            if r.decision != PENDING and r.export_object and r.export_generation
+        ),
+        None,
+    )
+    in_progress = any(r.decision == PENDING for r in rows)
+    return done, in_progress
 
 
 def _reserve(record: _Record, cfg: export_config.ExportConfig):
     """Check the per-user limit and, if it allows the request, insert the
     record as pending so concurrent requests by the same user see it.
     Serialised per user with a transaction-level advisory lock."""
-    window_start = record.created_at - timedelta(seconds=cfg.user_limit_window_seconds)
+    window_start = _window_start(record, cfg)
     with app.database_session() as session:
         with session.begin():
+            # Locks in a fixed order (user, then bucket): no deadlocks.
             session.execute(
                 text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
                 {"key": f"model_export:{record.user_email}"},
             )
+            if cfg.bucket_limit_bytes > 0:
+                session.execute(
+                    text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
+                    {"key": f"model_export_bucket:{record.bucket_name}"},
+                )
+                bucket_bytes = (
+                    session.query(
+                        func.coalesce(func.sum(models.ExportRecord.size_bytes), 0)
+                    )
+                    .filter(
+                        models.ExportRecord.bucket_name == record.bucket_name,
+                        models.ExportRecord.decision.in_(
+                            [ExportDecision.ALLOWED.value, PENDING]
+                        ),
+                        models.ExportRecord.created_at >= window_start,
+                    )
+                    .scalar()
+                )
+                if bucket_bytes + (record.size_bytes or 0) > cfg.bucket_limit_bytes:
+                    raise QuotaExceededError(
+                        "The export limit for this bucket has been reached; try again later.",
+                        detail=f"bucket window use {bucket_bytes} bytes",
+                        retry_after_seconds=cfg.user_limit_window_seconds,
+                    )
             used_bytes, used_count, oldest = (
                 session.query(
                     func.coalesce(func.sum(models.ExportRecord.size_bytes), 0),
@@ -259,7 +365,7 @@ def _attachment_disposition(filename: str) -> str:
     return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(filename)}"
 
 
-def _reader_for(blob, generation: int) -> export_validators.ObjectReader:
+def _read_range_for(blob, generation: int):
     def read_range(start: int, end: int) -> bytes:
         try:
             return blob.download_as_bytes(
@@ -275,7 +381,65 @@ def _reader_for(blob, generation: int) -> export_validators.ObjectReader:
                 detail="generation changed during the check",
             )
 
-    return export_validators.ObjectReader(blob.size, read_range)
+    return read_range
+
+
+def _sign(copy_blob, filename: str, generation: int, cfg) -> tuple:
+    expires_at = datetime.now(timezone.utc) + timedelta(seconds=cfg.link_expiry_seconds)
+    signed_url = copy_blob.generate_signed_url(
+        version="v4",
+        method="GET",
+        expiration=timedelta(seconds=cfg.link_expiry_seconds),
+        response_disposition=_attachment_disposition(filename),
+        response_type="application/octet-stream",
+        generation=generation,
+    )
+    return signed_url, expires_at
+
+
+def _payload(record: _Record, signed_url: str, cfg) -> dict:
+    return {
+        "export_id": str(record.export_id),
+        "signed_url": signed_url,
+        "expires_at": record.link_expires_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "expires_in": cfg.link_expiry_seconds,
+        "filename": record.object_name.rsplit("/", 1)[-1],
+        "size": record.size_bytes,
+        "format": record.format,
+        "crc32c": record.crc32c,
+        "md5_hash": record.md5_hash,
+    }
+
+
+def _commit_allowed(record: _Record):
+    try:
+        _store_final(record, required=True)
+    except RecordNotStoredError:
+        raise ExportUnavailableError(detail="record not stored; link withheld")
+
+
+def _reissue(previous, record: _Record, cfg) -> Optional[dict]:
+    """A fresh link for an existing copy, or None if the copy is gone."""
+    export_bucket = app.config.google_cloud_storage_client.bucket(
+        previous.export_bucket
+    )
+    copy = export_bucket.get_blob(
+        previous.export_object, generation=previous.export_generation
+    )
+    if copy is None:
+        return None
+    filename = record.object_name.rsplit("/", 1)[-1]
+    signed_url, expires_at = _sign(copy, filename, previous.export_generation, cfg)
+    record.decision = REISSUED
+    record.format = previous.format
+    record.content_check = previous.content_check
+    record.detail = f"repeat of {previous.id}"
+    record.export_bucket = previous.export_bucket
+    record.export_object = previous.export_object
+    record.export_generation = previous.export_generation
+    record.link_expires_at = expires_at
+    _commit_allowed(record)
+    return _payload(record, signed_url, cfg)
 
 
 def _copy_to_export_bucket(source_blob, record: _Record, cfg) -> object:
@@ -313,7 +477,8 @@ def _copy_to_export_bucket(source_blob, record: _Record, cfg) -> object:
 
 def export_object(request: entities.ExportSharedBucketObject) -> dict:
     """Run the export. Returns the success payload or raises a SharingError
-    (with ``export_id`` set in its ``extra``)."""
+    (with ``export_id`` set in its ``extra``). The link is returned only after
+    the record is committed."""
     cfg = export_config.load()
     record = _Record(
         export_id=uuid.uuid4(),
@@ -326,6 +491,7 @@ def export_object(request: entities.ExportSharedBucketObject) -> dict:
     try:
         if not cfg.enabled:
             raise ExportUnavailableError(detail=cfg.disabled_reason)
+        _check_refusal_budget(record, cfg)
 
         storage_client = app.config.google_cloud_storage_client
         try:
@@ -384,26 +550,35 @@ def export_object(request: entities.ExportSharedBucketObject) -> dict:
                 detail=f"content-encoding {blob.content_encoding}",
             )
 
+        previous, in_progress = _previous_export(record, cfg)
+        if previous is not None:
+            payload = _reissue(previous, record, cfg)
+            if payload is not None:
+                return payload
+        elif in_progress:
+            raise ExportUnavailableError(
+                "This file is already being prepared for download; try again shortly.",
+                detail="export of this file version in progress",
+                retry_after_seconds=30,
+            )
+
         _reserve(record, cfg)
 
-        result = validator.validate(
-            _reader_for(blob, blob.generation), cfg.content_scan_bytes
+        result = export_runner.run_validator(
+            record.extension,
+            blob.size,
+            _read_range_for(blob, blob.generation),
+            export_config.validator_limits(cfg),
+            cfg.validator_memory_bytes,
+            cfg.validator_timeout_seconds,
+            isolate=cfg.validator_isolation,
         )
         record.content_check = result.content_check
 
         try:
             copy = _copy_to_export_bucket(blob, record, cfg)
-            expires_at = datetime.now(timezone.utc) + timedelta(
-                seconds=cfg.link_expiry_seconds
-            )
-            filename = record.object_name.rsplit("/", 1)[-1]
-            signed_url = copy.generate_signed_url(
-                version="v4",
-                method="GET",
-                expiration=timedelta(seconds=cfg.link_expiry_seconds),
-                response_disposition=_attachment_disposition(filename),
-                response_type="application/octet-stream",
-                generation=copy.generation,
+            signed_url, expires_at = _sign(
+                copy, record.object_name.rsplit("/", 1)[-1], copy.generation, cfg
             )
         except google_exceptions.PreconditionFailed:
             raise NotFoundError(
@@ -417,19 +592,10 @@ def export_object(request: entities.ExportSharedBucketObject) -> dict:
         record.decision = ExportDecision.ALLOWED.value
         record.export_bucket = cfg.bucket
         record.export_object = copy.name
+        record.export_generation = copy.generation
         record.link_expires_at = expires_at
-        _store_final(record)
-        return {
-            "export_id": str(record.export_id),
-            "signed_url": signed_url,
-            "expires_at": expires_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "expires_in": cfg.link_expiry_seconds,
-            "filename": filename,
-            "size": record.size_bytes,
-            "format": record.format,
-            "crc32c": record.crc32c,
-            "md5_hash": record.md5_hash,
-        }
+        _commit_allowed(record)
+        return _payload(record, signed_url, cfg)
     except SharingError as error:
         record.decision = ExportDecision.REFUSED.value
         record.reason = error.code

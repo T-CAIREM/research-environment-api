@@ -24,10 +24,11 @@ class SharingData(Base):
 
 
 class ExportRecord(Base):
-    """One row per model-file export request, allowed or refused. ``decision``
-    is ``pending`` while an allowed-so-far request is being checked and copied,
-    then ``allowed`` or ``refused``. Pending and allowed rows count towards the
-    per-user volume limit."""
+    """One row per model-file export request. ``decision`` is ``pending`` while
+    a request is being checked and copied, then ``allowed`` or ``refused``;
+    ``reissued`` is a new link for a copy already made. Pending and allowed
+    rows count towards the volume limits; refused rows towards the refusal
+    budget."""
 
     __local_tablename__ = "export_records"
 
@@ -54,6 +55,9 @@ class ExportRecord(Base):
     content_check: Mapped[Optional[str]] = mapped_column(String(), nullable=True)
     export_bucket: Mapped[Optional[str]] = mapped_column(String(), nullable=True)
     export_object: Mapped[Optional[str]] = mapped_column(String(), nullable=True)
+    export_generation: Mapped[Optional[int]] = mapped_column(
+        BigInteger(), nullable=True
+    )
     link_expires_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True), nullable=True
     )

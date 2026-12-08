@@ -127,6 +127,7 @@ def env(mocker, mock_config, bucket, copies, monkeypatch):
     monkeypatch.setenv("MODEL_EXPORT_BUCKET", EXPORT_BUCKET)
     monkeypatch.setenv("API_CALLER_ALLOWLIST_MODE", "enforce")
     monkeypatch.setenv("API_ALLOWED_CALLERS", "portal@example.org")
+    monkeypatch.setenv("MODEL_EXPORT_VALIDATOR_ISOLATION", "inline")
     for name in (
         "MODEL_EXPORT_ALLOWED_EXTENSIONS",
         "MODEL_EXPORT_MAX_BYTES",
@@ -138,13 +139,27 @@ def env(mocker, mock_config, bucket, copies, monkeypatch):
 
 @pytest.fixture
 def records(mocker):
+    """Database side of the export, in memory: stored records, reservations,
+    the refusal budget check and the lookup of earlier exports."""
     stored = []
     reserved = []
-    mocker.patch.object(export, "_store_final", side_effect=lambda r: stored.append(r))
+    state = MagicMock(stored=stored, reserved=reserved, previous=(None, False))
+    state.fail_required = False
+
+    def store(record, required=False):
+        if required and state.fail_required:
+            raise export.RecordNotStoredError
+        stored.append(record)
+
+    mocker.patch.object(export, "_store_final", side_effect=store)
     mocker.patch.object(
         export, "_reserve", side_effect=lambda r, cfg: reserved.append(r)
     )
-    return MagicMock(stored=stored, reserved=reserved)
+    mocker.patch.object(export, "_check_refusal_budget")
+    mocker.patch.object(
+        export, "_previous_export", side_effect=lambda r, cfg: state.previous
+    )
+    return state
 
 
 def request(
@@ -427,3 +442,135 @@ class TestRecordsAndSettings:
         assert "\r" not in value and "\n" not in value
         assert value.startswith('attachment; filename="mo_del__ _.pt"')
         assert "filename*=UTF-8''" in value
+
+
+class TestRecordBeforeLink:
+    def test_link_is_withheld_when_the_record_cannot_be_stored(
+        self, env, bucket, records, copies
+    ):
+        add(bucket, "models/model.safetensors", safetensors_bytes())
+        records.fail_required = True
+        error = refused(request(), "export_unavailable")
+        assert "signed_url" not in error.extra
+        assert records.stored[-1].decision == "refused"
+        assert records.stored[-1].detail == "record not stored; link withheld"
+
+
+class TestRepeatRequests:
+    def previous(self):
+        return MagicMock(
+            id="11111111-1111-1111-1111-111111111111",
+            decision="allowed",
+            export_bucket=EXPORT_BUCKET,
+            export_object="exports/2026/12/08/x/model.safetensors",
+            export_generation=42,
+            format="safetensors",
+            content_check="passed",
+        )
+
+    def test_repeat_returns_a_fresh_link_for_the_same_copy(
+        self, env, bucket, records, copies, mocker
+    ):
+        add(bucket, "models/model.safetensors", safetensors_bytes())
+        records.previous = (self.previous(), False)
+        copy = FakeCopy("exports/2026/12/08/x/model.safetensors")
+        holder = MagicMock()
+        holder.get_blob.return_value = copy
+        env.bucket.side_effect = lambda name: holder
+
+        result = export.export_object(request(generation=GENERATION))
+
+        assert result["signed_url"] == "https://storage.googleapis.com/signed"
+        assert copy.signed["generation"] == 42
+        holder.get_blob.assert_called_once_with(
+            "exports/2026/12/08/x/model.safetensors", generation=42
+        )
+        assert records.reserved == []  # no quota consumed again
+        assert copies == {}  # nothing copied again
+        record = records.stored[-1]
+        assert record.decision == "reissued"
+        assert record.detail == "repeat of 11111111-1111-1111-1111-111111111111"
+
+    def test_repeat_with_the_copy_gone_exports_again(
+        self, env, bucket, records, copies
+    ):
+        add(bucket, "models/model.safetensors", safetensors_bytes())
+        records.previous = (self.previous(), False)
+        export_holder = env.bucket.side_effect
+
+        def bucket_for(name):
+            holder = export_holder(name)
+            holder.get_blob.return_value = None
+            return holder
+
+        env.bucket.side_effect = bucket_for
+        export.export_object(request())
+        assert records.stored[-1].decision == "allowed"
+        assert len(records.reserved) == 1
+
+    def test_export_in_progress(self, env, bucket, records):
+        add(bucket, "models/model.safetensors", safetensors_bytes())
+        records.previous = (None, True)
+        error = refused(request(), "export_unavailable")
+        assert error.extra["retry_after_seconds"] == 30
+        assert records.reserved == []
+
+
+class TestLimits:
+    def test_refusal_budget(self, env, bucket, records):
+        add(bucket, "models/model.safetensors", safetensors_bytes())
+        export._check_refusal_budget.side_effect = exceptions.QuotaExceededError(
+            detail="refusal budget", retry_after_seconds=60
+        )
+        refused(request(), "quota_exceeded")
+        assert records.reserved == []
+
+
+class TestIsolatedRun:
+    """The validator in a child process: results and refusals come back over
+    the pipe, reads are served by the parent, and a timeout refuses."""
+
+    def test_pass_and_refusal(self):
+        from research_environment_api.modules.sharing_management import (
+            export_runner,
+            export_validators,
+        )
+
+        data = safetensors_bytes()
+        result = export_runner.run_validator(
+            ".safetensors",
+            len(data),
+            lambda s, e: data[s : e + 1],
+            export_validators.Limits(),
+            1024**3,
+            60,
+        )
+        assert result.format == "safetensors"
+        csv = b"a,b\n" * 1000
+        with pytest.raises(exceptions.SignatureMismatchError):
+            export_runner.run_validator(
+                ".safetensors",
+                len(csv),
+                lambda s, e: csv[s : e + 1],
+                export_validators.Limits(),
+                1024**3,
+                60,
+            )
+
+    def test_timeout_refuses(self):
+        from research_environment_api.modules.sharing_management import (
+            export_runner,
+            export_validators,
+        )
+
+        data = safetensors_bytes()
+        with pytest.raises(exceptions.ContentRefusedError) as info:
+            export_runner.run_validator(
+                ".safetensors",
+                len(data),
+                lambda s, e: data[s : e + 1],
+                export_validators.Limits(),
+                1024**3,
+                0.001,
+            )
+        assert info.value.extra["detail"] == "check timed out"

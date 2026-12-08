@@ -1,7 +1,7 @@
 """add sharing_export_records
 
-One row per model-file export request (allowed or refused); also the source of
-the per-user export volume limit.
+One row per model-file export request (allowed, reissued or refused); also the
+source of the export limits.
 
 Revision ID: 9c1e2f7a4b6d
 Revises: f70b6b5a89ae
@@ -47,6 +47,7 @@ def upgrade():
         sa.Column("content_check", sa.String(), nullable=True),
         sa.Column("export_bucket", sa.String(), nullable=True),
         sa.Column("export_object", sa.String(), nullable=True),
+        sa.Column("export_generation", sa.BigInteger(), nullable=True),
         sa.Column("link_expires_at", sa.DateTime(timezone=True), nullable=True),
     )
     op.create_index(

@@ -74,3 +74,44 @@ def test_count_limit(sessions):
     export._reserve(record(1), cfg)
     with pytest.raises(QuotaExceededError):
         export._reserve(record(1), cfg)
+
+
+def test_bucket_limit(sessions):
+    cfg = replace(
+        export_config.load(),
+        user_limit_bytes=0,
+        user_limit_count=0,
+        bucket_limit_bytes=100,
+    )
+    export._reserve(record(80), cfg)
+    with pytest.raises(QuotaExceededError):
+        export._reserve(record(30), cfg)
+
+
+def test_refusal_budget(sessions):
+    cfg = replace(export_config.load(), user_refusal_limit=2)
+    for reason in ("signature_mismatch", "quota_exceeded", "content_refused"):
+        refused = record(1)
+        refused.decision = "refused"
+        refused.reason = reason
+        export._store_final(refused)
+    # quota_exceeded does not count: two counted refusals reach the budget.
+    with pytest.raises(QuotaExceededError):
+        export._check_refusal_budget(record(1), cfg)
+
+
+def test_previous_export_lookup(sessions):
+    cfg = export_config.load()
+    done = record(10)
+    done.object_generation = 7
+    done.decision = "allowed"
+    done.export_bucket = "exports"
+    done.export_object = "exports/x/m.pt"
+    done.export_generation = 3
+    export._store_final(done)
+    probe = record(10)
+    probe.object_generation = 7
+    found, in_progress = export._previous_export(probe, cfg)
+    assert found.id == done.export_id and not in_progress
+    probe.object_generation = 8
+    assert export._previous_export(probe, cfg) == (None, False)
