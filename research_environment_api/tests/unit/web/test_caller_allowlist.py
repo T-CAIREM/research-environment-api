@@ -68,12 +68,16 @@ class TestModes:
         claims["email"] = OTHER
         assert call(client, settings_route).status_code == 200
 
-    def test_enforce_allows_listed_email(self, client, claims, settings_route, monkeypatch):
+    def test_enforce_allows_listed_email(
+        self, client, claims, settings_route, monkeypatch
+    ):
         monkeypatch.setenv("API_CALLER_ALLOWLIST_MODE", "enforce")
         monkeypatch.setenv("API_ALLOWED_CALLERS", f" {PORTAL.upper()} ,other@x")
         assert call(client, settings_route).status_code == 200
 
-    def test_enforce_allows_listed_subject(self, client, claims, settings_route, monkeypatch):
+    def test_enforce_allows_listed_subject(
+        self, client, claims, settings_route, monkeypatch
+    ):
         monkeypatch.setenv("API_CALLER_ALLOWLIST_MODE", "enforce")
         monkeypatch.setenv("API_ALLOWED_CALLERS", PORTAL_SUB)
         claims["email"] = OTHER
@@ -140,7 +144,9 @@ class TestTokenErrors:
     def test_missing_token_is_401(self, client, settings_route):
         assert client.get(settings_route).status_code == 401
 
-    def test_invalid_token_is_401_not_500(self, client, mocker, decorators, settings_route):
+    def test_invalid_token_is_401_not_500(
+        self, client, mocker, decorators, settings_route
+    ):
         mocker.patch.object(
             decorators.id_token,
             "verify_oauth2_token",

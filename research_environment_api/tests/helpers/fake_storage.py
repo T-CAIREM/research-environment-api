@@ -49,12 +49,7 @@ class FakeBucket:
         self.deleted = True
 
     def members_of(self, role):
-        return {
-            m
-            for b in self.bindings
-            if b["role"] == role
-            for m in b["members"]
-        }
+        return {m for b in self.bindings if b["role"] == role for m in b["members"]}
 
 
 def standard_bindings():
@@ -64,7 +59,10 @@ def standard_bindings():
         {"role": VIEWER, "members": {f"user:{RO_SHAREE}"}},
         {
             "role": "roles/storage.legacyBucketOwner",
-            "members": {"projectOwner:sharing-project-1", "projectEditor:sharing-project-1"},
+            "members": {
+                "projectOwner:sharing-project-1",
+                "projectEditor:sharing-project-1",
+            },
         },
     ]
 

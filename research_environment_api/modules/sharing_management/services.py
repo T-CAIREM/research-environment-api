@@ -238,6 +238,9 @@ def generate_signed_url(generate_signed_url_entity: entities.GenerateSignedUrl):
 def get_shared_bucket_content(
     get_shared_bucket_content_entity: entities.GetSharedBucketContent,
 ) -> Iterable[entities.SharedBucketObject]:
+    # Imported here: the export module imports this one.
+    from research_environment_api.modules.sharing_management import export
+
     _authorize(
         get_shared_bucket_content_entity.bucket_name,
         get_shared_bucket_content_entity.user_email,
@@ -255,6 +258,7 @@ def get_shared_bucket_content(
     for blob in bucket_blobs:
         if blob.size == 0:
             continue
+        exportable, export_refusal = export.quick_exportability(blob.name, blob.size)
         files.append(
             entities.SharedBucketObject(
                 type=entities.BucketObjectType(entities.BucketObjectType.FILE),
@@ -264,6 +268,8 @@ def get_shared_bucket_content(
                 full_path=blob.name,
                 size_bytes=blob.size,
                 generation=blob.generation,
+                exportable=exportable,
+                export_refusal=export_refusal,
             )
         )
 

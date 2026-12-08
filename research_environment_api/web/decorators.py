@@ -41,9 +41,7 @@ def caller_allowlist_mode() -> str:
 
 def allowed_callers() -> frozenset:
     raw = environ.get(ALLOWED_CALLERS_ENV, "")
-    return frozenset(
-        entry.strip().lower() for entry in raw.split(",") if entry.strip()
-    )
+    return frozenset(entry.strip().lower() for entry in raw.split(",") if entry.strip())
 
 
 def caller_identity(claims: dict) -> str:
@@ -89,9 +87,7 @@ def validate_token(func):
 
         token = token.split("Bearer ")[-1]
         try:
-            result = id_token.verify_oauth2_token(
-                token, requests.Request(), AUDIENCE
-            )
+            result = id_token.verify_oauth2_token(token, requests.Request(), AUDIENCE)
         except ValueError:
             # Expired, malformed or wrongly signed tokens are a client error.
             return jsonify({"error": "Invalid token"}), 401
@@ -120,7 +116,9 @@ def validate_admin_page_auth(func):
     def wrapper(*args, **kwargs):
         auth = request.authorization
         if not auth or not services.authenticate_admin(auth.username, auth.password):
-            response = make_response("Could not verify your credentials for the admin area", 401)
+            response = make_response(
+                "Could not verify your credentials for the admin area", 401
+            )
             response.headers["WWW-Authenticate"] = 'Basic realm="Admin Panel"'
             return response
         return func(*args, **kwargs)

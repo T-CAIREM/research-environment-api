@@ -111,11 +111,12 @@ class TestRoles:
 
     def test_admin_binding_without_label_match_is_not_owner(self, env, bucket):
         bucket.labels = {"cloud_identity_username": "someone-else"}
-        assert access.user_role(bucket, bucket.bindings, OWNER) == access.BucketRole.READ_WRITE
+        assert (
+            access.user_role(bucket, bucket.bindings, OWNER)
+            == access.BucketRole.READ_WRITE
+        )
 
-    def test_recorded_sharee_who_relabels_the_bucket_is_not_owner(
-        self, env, bucket
-    ):
+    def test_recorded_sharee_who_relabels_the_bucket_is_not_owner(self, env, bucket):
         bucket.labels = {"cloud_identity_username": "legacy-writer"}
         assert (
             access.user_role(bucket, bucket.bindings, LEGACY_RW_SHAREE)
@@ -197,7 +198,9 @@ class TestListing:
     def test_every_member_can_list(self, env, email):
         env.list_blobs.return_value = _Listing([_blob("model.pt", 10)])
         result = services.get_shared_bucket_content(
-            entities.GetSharedBucketContent(bucket_name="b", subdir="", user_email=email)
+            entities.GetSharedBucketContent(
+                bucket_name="b", subdir="", user_email=email
+            )
         )
         files = [o for o in result if o.type == "file"]
         assert files[0].full_path == "model.pt"
@@ -212,18 +215,56 @@ class TestListing:
                 )
             )
 
+    def test_listing_marks_exportable_files(self, env, monkeypatch):
+        monkeypatch.setenv("MODEL_EXPORT_BUCKET", "export-bucket")
+        monkeypatch.setenv("MODEL_EXPORT_MAX_BYTES", "100")
+        env.list_blobs.return_value = _Listing(
+            [
+                _blob("model.safetensors", 10),
+                _blob("data.csv", 10),
+                _blob("big.onnx", 101),
+                _blob("runs/", 0),
+            ]
+        )
+        result = services.get_shared_bucket_content(
+            entities.GetSharedBucketContent(
+                bucket_name="b", subdir="", user_email=RO_SHAREE
+            )
+        )
+        flags = {o.name: (o.exportable, o.export_refusal) for o in result}
+        assert flags["model.safetensors"] == (True, None)
+        assert flags["data.csv"] == (False, "format_not_allowed")
+        assert flags["big.onnx"] == (False, "too_large")
+        assert flags["runs"] == (False, None)
+
+    def test_listing_when_export_is_off(self, env):
+        env.list_blobs.return_value = _Listing([_blob("model.pt", 10)])
+        result = services.get_shared_bucket_content(
+            entities.GetSharedBucketContent(
+                bucket_name="b", subdir="", user_email=OWNER
+            )
+        )
+        assert (result[0].exportable, result[0].export_refusal) == (
+            False,
+            "export_unavailable",
+        )
+
     def test_not_a_shared_bucket(self, env, project):
         project.return_value = sharing_project(parent="folders/1")
         with pytest.raises(exceptions.NotASharedBucketError):
             services.get_shared_bucket_content(
-                entities.GetSharedBucketContent(bucket_name="b", subdir="", user_email=OWNER)
+                entities.GetSharedBucketContent(
+                    bucket_name="b", subdir="", user_email=OWNER
+                )
             )
 
     def test_missing_bucket(self, env):
         env.get_bucket.side_effect = google_exceptions.NotFound("gone")
         with pytest.raises(exceptions.NotFoundError):
             services.get_shared_bucket_content(
-                entities.GetSharedBucketContent(bucket_name="b", subdir="", user_email=OWNER)
+                entities.GetSharedBucketContent(
+                    bucket_name="b", subdir="", user_email=OWNER
+                )
             )
 
 
@@ -265,7 +306,10 @@ class TestWrites:
         with pytest.raises(exceptions.InsufficientPermissionsError):
             services.create_shared_bucket_directory(
                 entities.CreateSharedBucketDirectory(
-                    bucket_name="b", parent_path="", user_email=email, directory_name="d"
+                    bucket_name="b",
+                    parent_path="",
+                    user_email=email,
+                    directory_name="d",
                 )
             )
         with pytest.raises(exceptions.InsufficientPermissionsError):
@@ -306,7 +350,9 @@ def _share(accessor, permissions, sharer=OWNER, project_id=SHARING_PROJECT_ID):
 
 class TestShare:
     def test_read_share_grants_viewer(self, env, bucket, mock_db_session):
-        mock_db_session.query.return_value.filter_by.return_value.first.return_value = None
+        mock_db_session.query.return_value.filter_by.return_value.first.return_value = (
+            None
+        )
         services.share_bucket_to(_share(STRANGER, enums.BucketPermissions.READ))
         assert f"user:{STRANGER}" in bucket.members_of(VIEWER)
         assert f"user:{STRANGER}" not in bucket.members_of(OBJECT_ADMIN)
@@ -315,14 +361,18 @@ class TestShare:
     def test_read_write_share_grants_object_admin_not_admin(
         self, env, bucket, mock_db_session
     ):
-        mock_db_session.query.return_value.filter_by.return_value.first.return_value = None
+        mock_db_session.query.return_value.filter_by.return_value.first.return_value = (
+            None
+        )
         services.share_bucket_to(_share(STRANGER, enums.BucketPermissions.READ_WRITE))
         assert f"user:{STRANGER}" in bucket.members_of(OBJECT_ADMIN)
         assert f"user:{STRANGER}" not in bucket.members_of(ADMIN)
 
     def test_mode_change_replaces_the_old_role(self, env, bucket, mock_db_session):
         existing = MagicMock(spec=models.SharingData)
-        mock_db_session.query.return_value.filter_by.return_value.first.return_value = existing
+        mock_db_session.query.return_value.filter_by.return_value.first.return_value = (
+            existing
+        )
         services.share_bucket_to(_share(RO_SHAREE, enums.BucketPermissions.READ_WRITE))
         assert f"user:{RO_SHAREE}" in bucket.members_of(OBJECT_ADMIN)
         assert f"user:{RO_SHAREE}" not in bucket.members_of(VIEWER)
@@ -331,13 +381,17 @@ class TestShare:
     def test_downgrade_of_legacy_admin_sharee_removes_admin(
         self, env, bucket, mock_db_session
     ):
-        mock_db_session.query.return_value.filter_by.return_value.first.return_value = MagicMock()
+        mock_db_session.query.return_value.filter_by.return_value.first.return_value = (
+            MagicMock()
+        )
         services.share_bucket_to(_share(LEGACY_RW_SHAREE, enums.BucketPermissions.READ))
         assert f"user:{LEGACY_RW_SHAREE}" not in bucket.members_of(ADMIN)
         assert f"user:{LEGACY_RW_SHAREE}" in bucket.members_of(VIEWER)
         assert f"user:{OWNER}" in bucket.members_of(ADMIN)
 
-    @pytest.mark.parametrize("sharer", [RW_SHAREE, LEGACY_RW_SHAREE, RO_SHAREE, STRANGER])
+    @pytest.mark.parametrize(
+        "sharer", [RW_SHAREE, LEGACY_RW_SHAREE, RO_SHAREE, STRANGER]
+    )
     def test_only_the_owner_can_share(self, env, bucket, sharer, mock_db_session):
         with pytest.raises(exceptions.InsufficientPermissionsError):
             services.share_bucket_to(
@@ -380,7 +434,9 @@ class TestRevoke:
         self, env, bucket, mock_db_session, accessor, role
     ):
         row = MagicMock(spec=models.SharingData)
-        mock_db_session.query.return_value.filter_by.return_value.first.return_value = row
+        mock_db_session.query.return_value.filter_by.return_value.first.return_value = (
+            row
+        )
         services.revoke_access_to_shared_bucket(_revoke(accessor))
         assert access.granted_roles(bucket.bindings, accessor) == set()
         assert row.state == enums.SharingState.REVOKED
@@ -389,12 +445,16 @@ class TestRevoke:
     def test_revoke_without_active_share_is_not_found(
         self, env, bucket, mock_db_session
     ):
-        mock_db_session.query.return_value.filter_by.return_value.first.return_value = None
+        mock_db_session.query.return_value.filter_by.return_value.first.return_value = (
+            None
+        )
         with pytest.raises(exceptions.NotFoundError):
             services.revoke_access_to_shared_bucket(_revoke(RO_SHAREE))
         assert bucket.set_policies == []
 
-    @pytest.mark.parametrize("sharer", [RW_SHAREE, LEGACY_RW_SHAREE, RO_SHAREE, STRANGER])
+    @pytest.mark.parametrize(
+        "sharer", [RW_SHAREE, LEGACY_RW_SHAREE, RO_SHAREE, STRANGER]
+    )
     def test_only_the_owner_can_revoke(self, env, bucket, sharer, mock_db_session):
         with pytest.raises(exceptions.InsufficientPermissionsError):
             services.revoke_access_to_shared_bucket(_revoke(RO_SHAREE, sharer=sharer))
@@ -439,7 +499,9 @@ class TestCreateAndDelete:
 
     def test_delete_marks_shares_revoked(self, env, bucket, mock_db_session):
         rows = [MagicMock(spec=models.SharingData), MagicMock(spec=models.SharingData)]
-        mock_db_session.query.return_value.filter_by.return_value.all.return_value = rows
+        mock_db_session.query.return_value.filter_by.return_value.all.return_value = (
+            rows
+        )
         services.delete_shared_bucket(
             entities.SharedBucketDeletion(bucket_name="b", user_email=OWNER)
         )
@@ -459,10 +521,14 @@ class TestCreateAndDelete:
             )
         assert not bucket.deleted
 
-    def test_delete_refuses_any_other_bucket(self, env, bucket, project, mock_db_session):
+    def test_delete_refuses_any_other_bucket(
+        self, env, bucket, project, mock_db_session
+    ):
         project.return_value = sharing_project(parent="folders/1")
         with pytest.raises(exceptions.NotASharedBucketError):
-            services.delete_shared_bucket(entities.SharedBucketDeletion(bucket_name="b"))
+            services.delete_shared_bucket(
+                entities.SharedBucketDeletion(bucket_name="b")
+            )
         assert not bucket.deleted
 
 
@@ -484,7 +550,9 @@ class TestDetailAndMounts:
 
     def test_bucket_detail_for_stranger_is_empty(self, env):
         assert (
-            services.get_bucket(entities.GetSharedBucket(bucket_name="b", user_email=STRANGER))
+            services.get_bucket(
+                entities.GetSharedBucket(bucket_name="b", user_email=STRANGER)
+            )
             is None
         )
 
@@ -498,7 +566,9 @@ class TestDetailAndMounts:
         ],
     )
     def test_workbench_mount_modes(self, env, email, mode):
-        assert services.specify_buckets_fusing_permissions(["b", ""], email) == {"b": mode}
+        assert services.specify_buckets_fusing_permissions(["b", ""], email) == {
+            "b": mode
+        }
 
     def test_no_mount_for_strangers_or_other_buckets(self, env, project):
         assert services.specify_buckets_fusing_permissions(["b"], STRANGER) == {}

@@ -30,6 +30,23 @@ import pytest
 class TestSharingBucketIntegration:
     """Bucket lifecycle: create / delete / share / revoke."""
 
+    @pytest.fixture(autouse=True)
+    def platform_shared_buckets(self, mocker):
+        """Every labelled emulator bucket counts as a platform shared bucket.
+
+        The real check reads the bucket's project from Resource Manager, which
+        the emulator does not provide."""
+        from research_environment_api.modules.sharing_management import access
+
+        mocker.patch.object(
+            access,
+            "is_platform_shared_bucket",
+            side_effect=lambda bucket: bool(
+                (bucket.labels or {}).get(access.OWNER_LABEL)
+            ),
+        )
+        mocker.patch.object(access, "bucket_project_id", return_value=None)
+
     # ------------------------------------------------------------------
     # IAM policy mock (fake-gcs-server does not support /iam endpoint)
     # ------------------------------------------------------------------
@@ -498,3 +515,71 @@ class TestSharingBucketIntegration:
                 },
             )
         assert "bucket_name" in exc_info.value.messages
+
+    # ------------------------------------------------------------------
+    # roles: read-only sharees and other users
+    # ------------------------------------------------------------------
+
+    def _shared_bucket(self, client, fake_gcs_client, name, owner, project):
+        self._create_bucket(client, bucket_name=name, email=owner, project_id=project)
+        return next(
+            b for b in fake_gcs_client.list_buckets(project=project) if name in b.name
+        )
+
+    def test_read_only_sharee_lists_but_cannot_upload(
+        self, client, db_session, mock_gcp_environment, fake_gcs_client
+    ):
+        owner, reader = "ro-owner@example.com", "ro-reader@example.com"
+        bucket = self._shared_bucket(
+            client, fake_gcs_client, "robkt", owner, "ws-proj-ro"
+        )
+        client.post(
+            "/sharing/bucket/share",
+            json={
+                "sharer_email": owner,
+                "project_id": "ws-proj-ro",
+                "accessor_email": reader,
+                "bucket_name": bucket.name,
+                "permissions": "read",
+            },
+        )
+
+        listing = client.get(
+            f"/sharing/{bucket.name}", query_string={"user_email": reader, "subdir": ""}
+        )
+        assert listing.status_code == 200
+
+        upload = client.post(
+            "/sharing/bucket/generate_signed_url",
+            json={
+                "filename": "x.pt",
+                "size": 1,
+                "bucket_name": bucket.name,
+                "user_email": reader,
+            },
+        )
+        assert upload.status_code == 403
+        assert upload.json["error"] == "not_authorized"
+
+    def test_other_user_cannot_share_or_list_someone_elses_bucket(
+        self, client, db_session, mock_gcp_environment, fake_gcs_client
+    ):
+        owner, other = "x-owner@example.com", "x-other@example.com"
+        bucket = self._shared_bucket(
+            client, fake_gcs_client, "xbkt", owner, "ws-proj-x"
+        )
+        share = client.post(
+            "/sharing/bucket/share",
+            json={
+                "sharer_email": other,
+                "project_id": "ws-proj-x",
+                "accessor_email": other,
+                "bucket_name": bucket.name,
+                "permissions": "read_write",
+            },
+        )
+        assert share.status_code == 403
+        listing = client.get(
+            f"/sharing/{bucket.name}", query_string={"user_email": other, "subdir": ""}
+        )
+        assert listing.status_code == 403

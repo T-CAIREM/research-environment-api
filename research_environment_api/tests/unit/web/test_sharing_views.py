@@ -1,0 +1,223 @@
+"""HTTP shape of the sharing routes: export, settings, refusal codes."""
+
+import marshmallow
+import pytest
+
+from research_environment_api.modules.sharing_management import entities, exceptions
+
+
+@pytest.fixture
+def keep_swagger_file(mocker):
+    mocker.patch("research_environment_api.web.app.persist_apispec")
+
+
+@pytest.fixture
+def app(keep_swagger_file, app):
+    return app
+
+
+@pytest.fixture
+def api(client, mocker):
+    from research_environment_api.web import decorators
+
+    mocker.patch.object(
+        decorators.id_token,
+        "verify_oauth2_token",
+        return_value={
+            "aud": decorators.AUDIENCE,
+            "email": "portal@example.org",
+            "email_verified": True,
+            "sub": "1",
+        },
+    )
+    return client
+
+
+@pytest.fixture
+def export_module():
+    from research_environment_api.modules.sharing_management import export
+
+    return export
+
+
+@pytest.fixture
+def services_module():
+    from research_environment_api.modules.sharing_management import services
+
+    return services
+
+
+AUTH = {"Authorization": "Bearer t"}
+BODY = {
+    "bucket_name": "b",
+    "full_path": "m/model.pt",
+    "user_email": "user@example.org",
+    "generation": 5,
+}
+
+
+def test_export_success(api, mocker, export_module):
+    payload = {
+        "export_id": "id-1",
+        "signed_url": "https://storage.googleapis.com/x",
+        "expires_at": "2026-12-08T15:00:00Z",
+        "expires_in": 900,
+        "filename": "model.pt",
+        "size": 10,
+        "format": "pytorch",
+        "crc32c": "c==",
+        "md5_hash": None,
+    }
+    run = mocker.patch.object(export_module, "export_object", return_value=payload)
+    response = api.post("/sharing/bucket/export", json=BODY, headers=AUTH)
+    assert response.status_code == 200
+    assert response.get_json() == payload
+    sent = run.call_args.args[0]
+    assert isinstance(sent, entities.ExportSharedBucketObject)
+    assert (sent.full_path, sent.generation, sent.caller) == (
+        "m/model.pt",
+        5,
+        "portal@example.org",
+    )
+
+
+@pytest.mark.parametrize(
+    "error, status",
+    [
+        (exceptions.InsufficientPermissionsError, 403),
+        (exceptions.NotASharedBucketError, 403),
+        (exceptions.NotFoundError, 404),
+        (exceptions.FormatNotAllowedError, 422),
+        (exceptions.SignatureMismatchError, 422),
+        (exceptions.ContentRefusedError, 422),
+        (exceptions.TooLargeError, 413),
+        (exceptions.QuotaExceededError, 429),
+        (exceptions.ExportUnavailableError, 503),
+    ],
+)
+def test_export_refusals(api, mocker, export_module, error, status):
+    mocker.patch.object(
+        export_module,
+        "export_object",
+        side_effect=error(detail="internal detail", export_id="id-2"),
+    )
+    response = api.post("/sharing/bucket/export", json=BODY, headers=AUTH)
+    assert response.status_code == status
+    body = response.get_json()
+    assert body["error"] == error.code
+    assert body["export_id"] == "id-2"
+    assert body["message"]
+    assert "detail" not in body
+
+
+def test_quota_refusal_sets_retry_after(api, mocker, export_module):
+    mocker.patch.object(
+        export_module,
+        "export_object",
+        side_effect=exceptions.QuotaExceededError(
+            retry_after_seconds=120, export_id="x"
+        ),
+    )
+    response = api.post("/sharing/bucket/export", json=BODY, headers=AUTH)
+    assert response.status_code == 429
+    assert response.headers["Retry-After"] == "120"
+    assert response.get_json()["retry_after_seconds"] == 120
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {k: v for k, v in BODY.items() if k != "full_path"},
+        {**BODY, "user_email": "not-an-email"},
+        {**BODY, "full_path": ""},
+    ],
+)
+def test_export_bad_body(api, mocker, export_module, body):
+    # The app-wide handler in wsgi.py turns this into a 400.
+    run = mocker.patch.object(export_module, "export_object")
+    with pytest.raises(marshmallow.ValidationError):
+        api.post("/sharing/bucket/export", json=body, headers=AUTH)
+    run.assert_not_called()
+
+
+def test_export_settings(api, mocker, export_module):
+    mocker.patch.object(
+        export_module,
+        "export_settings",
+        return_value={
+            "enabled": True,
+            "allowed_extensions": [".pt"],
+            "max_bytes": 5,
+            "link_expiry_seconds": 900,
+        },
+    )
+    response = api.get("/sharing/export/settings", headers=AUTH)
+    assert response.status_code == 200
+    assert response.get_json()["allowed_extensions"] == [".pt"]
+
+
+def test_export_settings_needs_a_token(client):
+    assert client.get("/sharing/export/settings").status_code == 401
+
+
+def test_listing_shape(api, mocker, services_module):
+    mocker.patch.object(
+        services_module,
+        "get_shared_bucket_content",
+        return_value=[
+            entities.SharedBucketObject(
+                type=entities.BucketObjectType.FILE,
+                name="model.pt",
+                full_path="model.pt",
+                size="10 B",
+                modification_time="2026-12-08",
+                size_bytes=10,
+                generation=7,
+                exportable=True,
+            ),
+            entities.SharedBucketObject(
+                type=entities.BucketObjectType.DIRECTORY, name="runs", full_path="runs/"
+            ),
+        ],
+    )
+    response = api.get(
+        "/sharing/b",
+        query_string={"subdir": "", "user_email": "u@example.org"},
+        headers=AUTH,
+    )
+    assert response.status_code == 200
+    file_item, dir_item = response.get_json()
+    assert file_item["exportable"] is True and file_item["export_refusal"] is None
+    assert file_item["size_bytes"] == 10 and file_item["generation"] == 7
+    assert dir_item["exportable"] is False
+
+
+def test_existing_routes_return_codes_not_500(api, mocker, services_module):
+    mocker.patch.object(
+        services_module,
+        "generate_signed_url",
+        side_effect=exceptions.InsufficientPermissionsError,
+    )
+    response = api.post(
+        "/sharing/bucket/generate_signed_url",
+        json={
+            "filename": "a.pt",
+            "size": 1,
+            "bucket_name": "b",
+            "user_email": "u@example.org",
+        },
+        headers=AUTH,
+    )
+    assert response.status_code == 403
+    assert response.get_json()["error"] == "not_authorized"
+
+
+def test_delete_passes_optional_user_email(api, mocker, services_module):
+    run = mocker.patch.object(services_module, "delete_shared_bucket")
+    api.delete("/sharing/bucket/delete", json={"bucket_name": "b"}, headers=AUTH)
+    api.delete(
+        "/sharing/bucket/delete",
+        json={"bucket_name": "b", "user_email": "o@example.org"},
+        headers=AUTH,
+    )
+    assert [c.args[0].user_email for c in run.call_args_list] == [None, "o@example.org"]
