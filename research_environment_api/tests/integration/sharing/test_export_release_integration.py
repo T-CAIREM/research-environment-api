@@ -237,7 +237,9 @@ def test_expiry_race(sessions, db_engine):
         ]
     assert row.decision == "expired"
     assert actions == ["expire_hold"]
-    assert sum(r for r in results if isinstance(r, int)) == 1
+    # Whichever call got the row first expired it (the release looks first
+    # too); the others found nothing due or a record no longer pending.
+    assert sum(r for r in results if isinstance(r, int)) <= 1
     assert all(isinstance(e, NotPendingError) for e in errors)
 
 

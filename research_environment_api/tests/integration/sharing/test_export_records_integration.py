@@ -89,6 +89,7 @@ def test_count_limit(sessions):
 def test_bucket_limit(sessions):
     cfg = replace(
         export_config.load(),
+        release_mode="auto",
         user_limit_bytes=0,
         user_limit_count=0,
         bucket_limit_bytes=100,
