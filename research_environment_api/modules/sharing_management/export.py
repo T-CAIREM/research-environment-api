@@ -643,8 +643,14 @@ def copy_metadata(record: _Record) -> dict:
 
 
 def _copy_to_export_bucket(source_blob, record: _Record, cfg) -> object:
+    """Copy the checked object version into the export bucket. ``cfg`` may be
+    None when the record already names the export bucket (the held copy made
+    by the background task); the record's bucket is preferred either way."""
     storage_client = app.config.google_cloud_storage_client
-    export_bucket = storage_client.bucket(record.export_bucket or cfg.bucket)
+    bucket_name = record.export_bucket or (cfg.bucket if cfg is not None else "")
+    if not bucket_name:
+        raise ExportUnavailableError(detail="no export bucket")
+    export_bucket = storage_client.bucket(bucket_name)
     destination = export_bucket.blob(copy_name(record))
     destination.content_type = "application/octet-stream"
     destination.metadata = copy_metadata(record)

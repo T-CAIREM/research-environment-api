@@ -446,9 +446,13 @@ def complete_copy(export_id) -> str:
     storage_client = app.config.google_cloud_storage_client
     copy = _copy_in_place(storage_client, record)
     if copy is None:
+        # A plain reference to the source object; nothing is read from it.
+        # Its size and checksum are not set on the reference: Blob.size is a
+        # read-only property of the storage client, and the copy takes both
+        # from the record (which holds the checked object's values). The
+        # version copied is pinned by if_source_generation_match in
+        # export._copy_to_export_bucket.
         source = storage_client.bucket(row.bucket_name).blob(row.object_name)
-        source.size = row.size_bytes
-        source.crc32c = row.crc32c
         try:
             copy = export._copy_to_export_bucket(source, record, None)
         except google_exceptions.PreconditionFailed:
