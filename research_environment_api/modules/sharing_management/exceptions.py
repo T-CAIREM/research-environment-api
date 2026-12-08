@@ -131,3 +131,21 @@ class ValidationFailuresExceededError(SharingError):
     code = "validation_failures_exceeded"
     status = 429
     default_message = "Too many of your files could not be checked; try again later."
+
+
+class OwnershipCheckUnavailableError(SharingError):
+    """A dependency of an access check (Resource Manager, the share table)
+    could not be read."""
+
+    code = "ownership_check_unavailable"
+    status = 503
+    default_message = "Access could not be checked; try again later."
+
+
+class DependencyUnavailableError(SharingError):
+    """A service the request needs (storage, the database, a Google API)
+    failed or did not answer."""
+
+    code = "dependency_unavailable"
+    status = 503
+    default_message = "A service this request needs is unavailable; try again later."

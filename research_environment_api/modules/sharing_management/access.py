@@ -20,6 +20,13 @@ A write role without an active share gives no access.
 
 Share rows whose sharer is also the sharee are ignored everywhere.
 
+Users are compared with ``identities.same_identity`` (the owner label, IAM
+binding members and share rows alike).
+
+A failure to read the bucket's project (other than "not found" or "no
+permission", which mean "not a shared bucket") or the share table refuses
+with ``ownership_check_unavailable`` (503).
+
 Where the label and the bindings disagree (the labelled user holds no admin
 binding), nobody is the owner: sharing, revoking and deleting the bucket are
 refused until an operator fixes the bucket; the other users keep what their
@@ -30,9 +37,19 @@ import time
 from enum import StrEnum
 from typing import Iterable, Optional
 
+from google.api_core import exceptions as google_exceptions
+
 from research_environment_api.modules.app import app
+from research_environment_api.modules.identities import (
+    iam_member_identity,
+    identity_key,
+    same_identity,
+)
 from research_environment_api.modules.logger import logger
 from research_environment_api.modules.sharing_management import enums, models
+from research_environment_api.modules.sharing_management.exceptions import (
+    OwnershipCheckUnavailableError,
+)
 
 OWNER_LABEL = "cloud_identity_username"
 SHARING_PROJECT_LABEL = ("type", "data-sharing")
@@ -43,9 +60,12 @@ READER_ROLE = enums.IamSharingRole.USER.value
 # Every role the sharing endpoints grant to a user (owner or sharee).
 PLATFORM_USER_ROLES = frozenset({ADMIN_ROLE, WRITER_ROLE, READER_ROLE})
 
-# Platform-shared check results are cached per project number: projects do not
-# move between folders in normal operation.
-_PROJECT_CACHE_TTL_SECONDS = 3600
+# Project lookups that found a project are kept for a few minutes per pod, so a
+# listing of many buckets in one project reads it once. A project moved,
+# relabelled or deleted by someone else is seen within this time; the API's
+# own deletions are forgotten at once (forget_project). Lookups that found
+# nothing or failed are never kept.
+_PROJECT_CACHE_TTL_SECONDS = 300
 _project_cache: dict[str, tuple[float, Optional[dict]]] = {}
 
 
@@ -63,7 +83,8 @@ def user_member(email: str) -> str:
 
 
 def username_of(email: str) -> str:
-    return email.split("@")[0]
+    """The form owner labels hold: the username of an organisation address."""
+    return identity_key(email)
 
 
 def _binding_role(binding) -> str:
@@ -76,17 +97,39 @@ def _binding_members(binding) -> Iterable[str]:
 
 def granted_roles(bindings: Iterable, email: str) -> set[str]:
     """The platform user roles ``email`` holds directly in ``bindings``."""
-    member = user_member(email)
     return {
         _binding_role(binding)
         for binding in bindings
         if _binding_role(binding) in PLATFORM_USER_ROLES
-        and member in _binding_members(binding)
+        and any(
+            same_identity(iam_member_identity(member), email)
+            for member in _binding_members(binding)
+        )
     }
 
 
 def _clear_project_cache():
     _project_cache.clear()
+    _forgotten.clear()
+
+
+# Projects this pod has asked to delete are not cached again for this long.
+_FORGOTTEN_SECONDS = 3600
+_forgotten: dict[str, float] = {}
+
+
+def forget_project(project_id: str):
+    """Drop a project from the lookup cache, and keep it out of the cache for
+    a while: the API is deleting it."""
+    _forgotten[project_id] = time.monotonic()
+    for number, (_, info) in list(_project_cache.items()):
+        if info and info.get("project_id") == project_id:
+            _project_cache.pop(number, None)
+
+
+def _cacheable(info: dict) -> bool:
+    forgotten = _forgotten.get(info.get("project_id"))
+    return forgotten is None or time.monotonic() - forgotten >= _FORGOTTEN_SECONDS
 
 
 def _sharing_folder() -> str:
@@ -109,15 +152,17 @@ def _lookup_project(project_number: str) -> Optional[dict]:
             "labels": dict(project.labels),
             "state": getattr(project.state, "name", str(project.state)),
         }
-    except Exception as error:  # not found, no permission, transient
+    except (google_exceptions.NotFound, google_exceptions.PermissionDenied):
+        return None
+    except Exception as error:
         logger.warning(
             "Could not read project %s for the shared-bucket check: %s",
             project_number,
             type(error).__name__,
         )
-        # Do not cache failures: a transient error must not stick for an hour.
-        return None
-    _project_cache[project_number] = (now, info)
+        raise OwnershipCheckUnavailableError(detail="project lookup failed")
+    if _cacheable(info):
+        _project_cache[project_number] = (now, info)
     return info
 
 
@@ -154,16 +199,22 @@ def bucket_project_id(bucket) -> Optional[str]:
 def has_active_share(bucket_name: str, email: str) -> bool:
     """True if the sharing table holds an active share of the bucket with
     ``email`` as the sharee, made by someone other than ``email``."""
-    with app.database_session() as session:
-        sharers = [
-            row.sharer_email
-            for row in session.query(models.SharingData.sharer_email).filter_by(
-                bucket_name=bucket_name,
-                accessor_email=email,
-                state=enums.SharingState.SHARED,
+    try:
+        with app.database_session() as session:
+            rows = (
+                session.query(
+                    models.SharingData.sharer_email, models.SharingData.accessor_email
+                )
+                .filter_by(bucket_name=bucket_name, state=enums.SharingState.SHARED)
+                .all()
             )
-        ]
-    return any((sharer or "").lower() != email.lower() for sharer in sharers)
+    except Exception as error:
+        logger.warning("Share table lookup failed: %s", type(error).__name__)
+        raise OwnershipCheckUnavailableError(detail="share lookup failed")
+    return any(
+        same_identity(accessor, email) and not same_identity(sharer, email)
+        for sharer, accessor in rows
+    )
 
 
 def user_role(bucket, bindings: Iterable, email: str) -> Optional[BucketRole]:
@@ -177,7 +228,7 @@ def user_role(bucket, bindings: Iterable, email: str) -> Optional[BucketRole]:
     shared = has_active_share(bucket.name, email) if write_role else None
     if (
         ADMIN_ROLE in roles
-        and labels.get(OWNER_LABEL) == username_of(email)
+        and same_identity(labels.get(OWNER_LABEL), email)
         and not shared
     ):
         return BucketRole.OWNER
