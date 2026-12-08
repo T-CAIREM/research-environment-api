@@ -63,7 +63,9 @@ def list_active_users_per_dataset():
 @monitoring_management_bp.route("/events")
 def server_side_event():
     origin = request.headers.get("Origin", "")
-    allowed_origin = origin if origin in current_app.config["CORS_ALLOWED_ORIGINS"] else ""
+    allowed_origin = (
+        origin if origin in current_app.config["CORS_ALLOWED_ORIGINS"] else ""
+    )
     return Response(
         stream_with_context(services.stream_workflow_events()),
         mimetype="text/event-stream",
