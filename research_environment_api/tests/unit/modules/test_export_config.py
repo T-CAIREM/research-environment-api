@@ -1,0 +1,156 @@
+"""Export settings read from the environment: numbers and list entries."""
+
+import dataclasses
+import os
+
+import pytest
+
+from research_environment_api.modules.sharing_management import export_config
+
+NUMERIC = (
+    "MODEL_EXPORT_MAX_BYTES",
+    "MODEL_EXPORT_LINK_EXPIRY_SECONDS",
+    "MODEL_EXPORT_USER_LIMIT_BYTES",
+    "MODEL_EXPORT_USER_LIMIT_COUNT",
+    "MODEL_EXPORT_USER_LIMIT_WINDOW_SECONDS",
+    "MODEL_EXPORT_CONTENT_SCAN_BYTES",
+    "MODEL_EXPORT_USER_REFUSAL_LIMIT",
+    "MODEL_EXPORT_VALIDATOR_FAILURE_LIMIT",
+    "MODEL_EXPORT_BUCKET_LIMIT_BYTES",
+    "MODEL_EXPORT_SAFETENSORS_HEADER_MAX_BYTES",
+    "MODEL_EXPORT_READ_BUDGET_BYTES",
+    "MODEL_EXPORT_VALIDATOR_MEMORY_BYTES",
+    "MODEL_EXPORT_VALIDATOR_TIMEOUT_SECONDS",
+    "MODEL_EXPORT_VALIDATION_SLOTS",
+    "MODEL_EXPORT_VALIDATION_SLOT_WAIT_SECONDS",
+    "MODEL_EXPORT_COPY_ALLOWANCE_SECONDS",
+    "MODEL_EXPORT_MAX_READS",
+    "MODEL_EXPORT_TEXT_BUDGET_BYTES",
+    "MODEL_EXPORT_ROW_LINES",
+    "MODEL_EXPORT_R_TABLE_ROWS",
+    "MODEL_EXPORT_MEMBER_INFLATE_MAX_BYTES",
+)
+ZERO_ALLOWED = (
+    "MODEL_EXPORT_USER_LIMIT_BYTES",
+    "MODEL_EXPORT_USER_LIMIT_COUNT",
+    "MODEL_EXPORT_USER_REFUSAL_LIMIT",
+    "MODEL_EXPORT_VALIDATOR_FAILURE_LIMIT",
+    "MODEL_EXPORT_BUCKET_LIMIT_BYTES",
+    "MODEL_EXPORT_VALIDATION_SLOTS",
+    "MODEL_EXPORT_VALIDATION_SLOT_WAIT_SECONDS",
+)
+
+
+@pytest.fixture(autouse=True)
+def clean_environment(monkeypatch):
+    for name in list(os.environ):
+        if name.startswith("MODEL_EXPORT_"):
+            monkeypatch.delenv(name)
+
+
+def test_the_list_covers_every_whole_number_setting():
+    """Every int field of the configuration is read from a variable in NUMERIC."""
+    int_fields = [
+        f.name for f in dataclasses.fields(export_config.ExportConfig) if f.type is int
+    ]
+    assert len(int_fields) == len(NUMERIC)
+    assert set(export_config.ZERO_ALLOWED) == set(ZERO_ALLOWED)
+
+
+def test_defaults_load():
+    cfg = export_config.load()
+    assert cfg.validator_failure_limit == 2
+    assert cfg.extra_safetensors_dtypes == () and cfg.extra_ggml_types == ()
+
+
+@pytest.mark.parametrize("name", NUMERIC)
+@pytest.mark.parametrize("value", ["-1", "-100", "1.5", "ten", "1e3", "0x10"])
+def test_negative_and_malformed_numbers_are_rejected(monkeypatch, name, value):
+    monkeypatch.setenv(name, value)
+    with pytest.raises(export_config.ConfigurationError) as error:
+        export_config.load()
+    assert name in str(error.value)
+
+
+@pytest.mark.parametrize("name", NUMERIC)
+def test_zero(monkeypatch, name):
+    """0 is accepted where it means "no limit" or "no wait", rejected elsewhere."""
+    monkeypatch.setenv(name, "0")
+    if name in ZERO_ALLOWED:
+        export_config.load()
+    else:
+        with pytest.raises(export_config.ConfigurationError) as error:
+            export_config.load()
+        assert f"{name} must be 1 or more" in str(error.value)
+
+
+@pytest.mark.parametrize("name", NUMERIC)
+def test_positive_and_blank(monkeypatch, name):
+    defaults = export_config.load()
+    monkeypatch.setenv(name, " 7 ")
+    assert export_config.load() != defaults
+    monkeypatch.setenv(name, "  ")
+    assert export_config.load() == defaults
+
+
+def test_configuration_error_is_a_value_error():
+    assert issubclass(export_config.ConfigurationError, ValueError)
+
+
+class TestExtraEntries:
+    DTYPES = "MODEL_EXPORT_SAFETENSORS_EXTRA_DTYPES"
+    TYPES = "MODEL_EXPORT_GGUF_EXTRA_TYPES"
+
+    def test_well_formed(self, monkeypatch):
+        monkeypatch.setenv(self.DTYPES, " F128:128 , I128:128,")
+        monkeypatch.setenv(self.TYPES, "90:32:20, 91:1:4")
+        cfg = export_config.load()
+        assert cfg.extra_safetensors_dtypes == (("F128", 128), ("I128", 128))
+        assert cfg.extra_ggml_types == (("90", 32, 20), ("91", 1, 4))
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "F128",
+            "F128:",
+            ":128",
+            "F128:128:1",
+            "F128:0",
+            "F128:-8",
+            "F128:eight",
+            "F128:1.5",
+            "F 128:128",
+            "F128=128",
+            "F128:128,F128:64",
+            "F128:128;I128:128",
+            "1F:8",
+        ],
+    )
+    def test_bad_dtypes(self, monkeypatch, value):
+        monkeypatch.setenv(self.DTYPES, value)
+        with pytest.raises(export_config.ConfigurationError) as error:
+            export_config.load()
+        assert self.DTYPES in str(error.value)
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "90",
+            "90:32",
+            "90:32:20:1",
+            "90:0:20",
+            "90:32:0",
+            "90:-32:20",
+            "90:32:-20",
+            "-1:32:20",
+            "Q9:32:20",
+            "90:x:20",
+            "90:32:20,90:1:4",
+            "90::20",
+        ],
+    )
+    def test_bad_types(self, monkeypatch, value):
+        monkeypatch.setenv(self.TYPES, value)
+        with pytest.raises(export_config.ConfigurationError) as error:
+            export_config.load()
+        assert self.TYPES in str(error.value)

@@ -15,8 +15,11 @@ window returns a fresh link for the copy already made, without counting
 against the volume limits again (decision "reissued").
 
 Limits per window (MODEL_EXPORT_USER_LIMIT_WINDOW_SECONDS): volume and count
-of exports per user, volume per source bucket (optional), and refused
-requests per user.
+of exports per user, volume per source bucket (optional), refused requests
+per user, and checks that did not finish per user.
+
+A MODEL_EXPORT_* variable with a value its setting does not accept turns
+export off (export_unavailable) until it is corrected; the error is logged.
 """
 
 import json
@@ -54,6 +57,8 @@ from research_environment_api.modules.sharing_management.exceptions import (
     SharingError,
     SignatureMismatchError,
     TooLargeError,
+    ValidationFailuresExceededError,
+    ValidatorFailedError,
 )
 
 PENDING = "pending"
@@ -92,10 +97,23 @@ def extension_of(object_name: str) -> str:
     return os.path.splitext(object_name.rsplit("/", 1)[-1])[1].lower()
 
 
+def _load_config() -> export_config.ExportConfig:
+    """The configuration, or ExportUnavailableError when a variable holds a
+    value its setting does not accept."""
+    try:
+        return export_config.load()
+    except export_config.ConfigurationError as error:
+        logger.error("Export configuration: %s", error)
+        raise ExportUnavailableError(detail=f"configuration: {error}")
+
+
 def quick_exportability(object_name: str, size: Optional[int]):
     """(exportable, refusal code) from the extension and size only, for the
     listing. The export endpoint runs the full check."""
-    cfg = export_config.load()
+    try:
+        cfg = _load_config()
+    except ExportUnavailableError:
+        return False, ExportUnavailableError.code
     if not cfg.enabled:
         return False, ExportUnavailableError.code
     if extension_of(object_name) not in effective_extensions(cfg):
@@ -108,7 +126,15 @@ def quick_exportability(object_name: str, size: Optional[int]):
 
 
 def export_settings() -> dict:
-    cfg = export_config.load()
+    try:
+        cfg = _load_config()
+    except ExportUnavailableError:
+        return {
+            "enabled": False,
+            "allowed_extensions": [],
+            "max_bytes": export_config.DEFAULT_MAX_BYTES,
+            "link_expiry_seconds": export_config.DEFAULT_LINK_EXPIRY_SECONDS,
+        }
     return {
         "enabled": cfg.enabled,
         "allowed_extensions": effective_extensions(cfg),
@@ -183,10 +209,7 @@ class _Record:
 
 
 REISSUED = "reissued"
-# Refusals counted towards the per-user refusal budget: findings about the
-# request or the file. Not counted: limits (quota_exceeded), the service's own
-# state (export_unavailable, export_busy) and the validator's own limits
-# (not_checkable: time, reads, size of the structure, unsupported variant).
+# The refusal budget counts findings about the request or the file.
 COUNTED_REFUSALS = (
     "format_not_allowed",
     "signature_mismatch",
@@ -196,12 +219,9 @@ COUNTED_REFUSALS = (
     "not_authorized",
     "not_a_shared_bucket",
 )
-UNCOUNTED_REFUSALS = (
-    "quota_exceeded",
-    "export_unavailable",
-    "export_busy",
-    "not_checkable",
-)
+# The failure budget counts checks that did not finish (ValidatorFailedError):
+# stored with this reason, answered to the user as not_checkable.
+VALIDATOR_FAILURE = ValidatorFailedError.record_reason
 
 
 class RecordNotStoredError(Exception):
@@ -282,6 +302,40 @@ def _check_refusal_budget(record: _Record, cfg):
             "Too many refused export requests; try again later.",
             detail=f"refusal budget: {refusals} refused in the window",
             retry_after_seconds=cfg.user_limit_window_seconds,
+        )
+
+
+def _check_failure_budget(record: _Record, cfg):
+    """Refuse while the user has ``validator_failure_limit`` checks in the
+    window that ran out of time or memory or ended without a result."""
+    if cfg.validator_failure_limit <= 0:
+        return
+    with app.database_session() as session:
+        failures, oldest = (
+            session.query(
+                func.count(models.ExportRecord.id),
+                func.min(models.ExportRecord.created_at),
+            )
+            .filter(
+                models.ExportRecord.user_email == record.user_email,
+                models.ExportRecord.decision == ExportDecision.REFUSED.value,
+                models.ExportRecord.reason == VALIDATOR_FAILURE,
+                models.ExportRecord.created_at >= _window_start(record, cfg),
+            )
+            .one()
+        )
+    if failures >= cfg.validator_failure_limit:
+        retry_after = cfg.user_limit_window_seconds
+        if oldest is not None:
+            leaves_window = _aware(oldest) + timedelta(
+                seconds=cfg.user_limit_window_seconds
+            )
+            retry_after = max(
+                1, int((leaves_window - record.created_at).total_seconds())
+            )
+        raise ValidationFailuresExceededError(
+            detail=f"failure budget: {failures} unfinished checks in the window",
+            retry_after_seconds=retry_after,
         )
 
 
@@ -523,7 +577,6 @@ def export_object(request: entities.ExportSharedBucketObject) -> dict:
     """Run the export. Returns the success payload or raises a SharingError
     (with ``export_id`` set in its ``extra``). The link is returned only after
     the record is committed."""
-    cfg = export_config.load()
     record = _Record(
         export_id=uuid.uuid4(),
         user_email=request.user_email,
@@ -533,9 +586,11 @@ def export_object(request: entities.ExportSharedBucketObject) -> dict:
         extension=extension_of(request.full_path),
     )
     try:
+        cfg = _load_config()
         if not cfg.enabled:
             raise ExportUnavailableError(detail=cfg.disabled_reason)
         _check_refusal_budget(record, cfg)
+        _check_failure_budget(record, cfg)
 
         storage_client = app.config.google_cloud_storage_client
         try:
@@ -649,7 +704,7 @@ def export_object(request: entities.ExportSharedBucketObject) -> dict:
         return _payload(record, signed_url, cfg)
     except SharingError as error:
         record.decision = ExportDecision.REFUSED.value
-        record.reason = error.code
+        record.reason = getattr(error, "record_reason", error.code)
         record.detail = (error.extra.pop("detail", None) or error.message)[:500]
         if error.code == "content_refused":
             record.content_check = export_validators.ContentCheck.REFUSED

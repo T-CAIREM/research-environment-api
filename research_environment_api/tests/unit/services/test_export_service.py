@@ -156,6 +156,7 @@ def records(mocker):
         export, "_reserve", side_effect=lambda r, cfg: reserved.append(r)
     )
     mocker.patch.object(export, "_check_refusal_budget")
+    mocker.patch.object(export, "_check_failure_budget")
     mocker.patch.object(
         export, "_previous_export", side_effect=lambda r, cfg: state.previous
     )
@@ -525,6 +526,281 @@ class TestLimits:
         refused(request(), "quota_exceeded")
         assert records.reserved == []
 
+    def test_failure_budget(self, env, bucket, records, mocker):
+        """With the failure budget used up the request is refused before the
+        file is read or a slot is taken."""
+        blob = add(bucket, "models/model.safetensors", safetensors_bytes())
+        run = mocker.patch.object(export.export_runner, "run_validator")
+        export._check_failure_budget.side_effect = (
+            exceptions.ValidationFailuresExceededError(retry_after_seconds=120)
+        )
+        error = refused(request(), "validation_failures_exceeded")
+        assert error.status == 429
+        assert error.extra["retry_after_seconds"] == 120
+        run.assert_not_called()
+        assert blob.reads == [] and records.reserved == []
+        assert records.stored[-1].reason == "validation_failures_exceeded"
+        assert "validation_failures_exceeded" not in export.COUNTED_REFUSALS
+
+    @pytest.mark.parametrize(
+        "detail", ["check timed out", "check stopped", "check ran out of memory"]
+    )
+    def test_unfinished_check_is_recorded_as_a_validator_failure(
+        self, env, bucket, records, mocker, detail
+    ):
+        add(bucket, "models/model.safetensors", safetensors_bytes())
+        mocker.patch.object(
+            export.export_runner,
+            "run_validator",
+            side_effect=exceptions.ValidatorFailedError(detail=detail),
+        )
+        error = refused(request(), "not_checkable")
+        assert error.status == 422
+        record = records.stored[-1]
+        assert record.decision == "refused"
+        assert record.reason == export.VALIDATOR_FAILURE == "validator_failed"
+        assert record.detail == detail
+
+    def test_validator_limit_is_recorded_as_not_checkable(
+        self, env, bucket, records, mocker
+    ):
+        add(bucket, "models/model.safetensors", safetensors_bytes())
+        mocker.patch.object(
+            export.export_runner,
+            "run_validator",
+            side_effect=exceptions.NotCheckableError(detail="unsupported variant"),
+        )
+        refused(request(), "not_checkable")
+        assert records.stored[-1].reason == "not_checkable"
+
+
+class TestConfiguration:
+    """A variable with a value its setting does not accept turns export off."""
+
+    def test_export_is_refused_and_recorded(self, env, bucket, records, monkeypatch):
+        add(bucket, "models/model.safetensors", safetensors_bytes())
+        monkeypatch.setenv("MODEL_EXPORT_MAX_BYTES", "-1")
+        refused(request(), "export_unavailable")
+        assert records.stored[-1].detail.startswith(
+            "configuration: MODEL_EXPORT_MAX_BYTES must be 1 or more"
+        )
+
+    def test_listing_and_settings_report_export_off(self, env, monkeypatch):
+        monkeypatch.setenv("MODEL_EXPORT_VALIDATOR_TIMEOUT_SECONDS", "0")
+        assert export.quick_exportability("m.safetensors", 10) == (
+            False,
+            "export_unavailable",
+        )
+        settings = export.export_settings()
+        assert settings["enabled"] is False
+        assert settings["allowed_extensions"] == []
+
+
+class FakeConnection:
+    """The parent's end of the pipe: ``messages`` are what the child sends."""
+
+    def __init__(self, messages=()):
+        self.messages = list(messages)
+        self.sent = []
+
+    def poll(self, timeout=None):
+        return bool(self.messages)
+
+    def recv(self):
+        message = self.messages.pop(0)
+        if message is EOFError:
+            raise EOFError
+        return message
+
+    def send(self, message):
+        self.sent.append(message)
+
+    def close(self):
+        pass
+
+
+class FakeProcess:
+    def __init__(self, alive):
+        self.alive = alive
+        self.killed = False
+
+    def start(self):
+        pass
+
+    def is_alive(self):
+        return self.alive and not self.killed
+
+    def kill(self):
+        self.killed = True
+
+    def join(self, timeout=None):
+        pass
+
+
+@pytest.fixture
+def child(mocker):
+    """Run the parent side of run_validator against scripted child messages:
+    ``child(messages, alive=True, **limits)`` -> (call, parent connection,
+    process, reads made by the parent)."""
+    from research_environment_api.modules.sharing_management import (
+        export_runner,
+        export_validators,
+    )
+
+    def scripted(messages, alive=True, size=100, **limits):
+        connection = FakeConnection(messages)
+        process = FakeProcess(alive)
+        context = MagicMock()
+        context.Pipe.return_value = (connection, FakeConnection())
+        context.Process.return_value = process
+        mocker.patch.object(
+            export_runner.multiprocessing, "get_context", return_value=context
+        )
+        reads = []
+
+        def read_range(start, end):
+            reads.append((start, end))
+            return b"x" * (end - start + 1)
+
+        def call():
+            return export_runner.run_validator(
+                ".safetensors",
+                size,
+                read_range,
+                export_validators.Limits(**limits),
+                1024**3,
+                60,
+            )
+
+        return call, connection, process, reads
+
+    return scripted
+
+
+class TestRunnerFailures:
+    """A check that does not finish raises ValidatorFailedError; a refusal the
+    validator raises itself keeps its own class."""
+
+    def test_process_that_ends_without_a_result(self, child):
+        call, _connection, _process, _reads = child([], alive=False)
+        with pytest.raises(exceptions.ValidatorFailedError) as info:
+            call()
+        assert info.value.extra["detail"] == "check stopped"
+        assert info.value.code == "not_checkable"
+
+    def test_closed_pipe(self, child):
+        call, _connection, process, _reads = child([EOFError])
+        with pytest.raises(exceptions.ValidatorFailedError) as info:
+            call()
+        assert info.value.extra["detail"] == "check stopped"
+        assert process.killed
+
+    def test_out_of_memory(self, child):
+        call, *_ = child([("failed", "check ran out of memory")])
+        with pytest.raises(exceptions.ValidatorFailedError) as info:
+            call()
+        assert info.value.extra["detail"] == "check ran out of memory"
+
+    @pytest.mark.parametrize(
+        "message",
+        [
+            ("unknown",),
+            "text",
+            ("failed", "anything else"),
+            ("read", "0", 5),
+            ("readmany", [(0,)]),
+            ("readmany", 7),
+            ("result", "safetensors"),
+        ],
+    )
+    def test_unknown_message(self, child, message):
+        call, _connection, _process, reads = child([message])
+        with pytest.raises(exceptions.ValidatorFailedError) as info:
+            call()
+        assert info.value.extra["detail"] == "check sent an unknown message"
+        assert reads == []
+
+    def test_child_reports_memory_error_as_a_failure(self, mocker):
+        from research_environment_api.modules.sharing_management import (
+            export_runner,
+            export_validators,
+        )
+
+        mocker.patch.object(export_runner, "_limit_memory")
+        validator = MagicMock()
+        validator.validate.side_effect = MemoryError
+        mocker.patch.object(export_validators, "validator_for", return_value=validator)
+        connection = FakeConnection()
+        export_runner._child(
+            connection,
+            ".safetensors",
+            10,
+            export_runner._limits_dict(export_validators.Limits()),
+            1024,
+        )
+        assert connection.sent == [("failed", "check ran out of memory")]
+
+    def test_refusal_raised_by_the_validator_keeps_its_class(self, child):
+        call, *_ = child([("refused", "not_checkable", None, "unsupported variant")])
+        with pytest.raises(exceptions.NotCheckableError) as info:
+            call()
+        assert not isinstance(info.value, exceptions.ValidatorFailedError)
+        assert info.value.extra["detail"] == "unsupported variant"
+
+    def test_result(self, child):
+        call, connection, _process, reads = child(
+            [
+                ("read", 0, 9),
+                ("readmany", [(10, 19), (20, 29)]),
+                ("result", "f", "passed"),
+            ]
+        )
+        assert call().format == "f"
+        assert reads == [(0, 9), (10, 19), (20, 29)]
+        assert connection.sent == [("data", b"x" * 10), ("data", [b"x" * 10] * 2)]
+
+
+class TestParentReadCaps:
+    """The parent serves at most the read budget and the read count."""
+
+    def test_bytes(self, child):
+        call, connection, process, reads = child(
+            [("read", 0, 9), ("readmany", [(10, 14), (15, 20)]), ("read", 0, 0)],
+            read_budget_bytes=20,
+        )
+        with pytest.raises(exceptions.NotCheckableError) as info:
+            call()
+        assert info.value.extra["detail"] == "read budget exceeded"
+        assert not isinstance(info.value, exceptions.ValidatorFailedError)
+        # The request that passes the budget is refused before any of it is read.
+        assert reads == [(0, 9)]
+        assert connection.sent == [("data", b"x" * 10)]
+        assert process.killed
+
+    def test_exactly_the_budget_is_served(self, child):
+        call, *_ = child(
+            [("read", 0, 9), ("readmany", [(10, 14), (15, 19)]), ("result", "f", "p")],
+            read_budget_bytes=20,
+        )
+        assert call().format == "f"
+
+    def test_read_count(self, child):
+        call, _connection, _process, reads = child(
+            [("read", 0, 0), ("readmany", [(1, 1), (2, 2)])], max_reads=2
+        )
+        with pytest.raises(exceptions.NotCheckableError) as info:
+            call()
+        assert info.value.extra["detail"] == "too many reads"
+        assert reads == [(0, 0)]
+
+    def test_range_outside_the_object_is_not_read(self, child):
+        call, connection, _process, reads = child(
+            [("read", 90, 100), ("readmany", [(0, 1), (-1, 2)]), ("result", "f", "p")]
+        )
+        call()
+        assert reads == []
+        assert connection.sent == [("refused", "read outside the object")] * 2
+
 
 class TestIsolatedRun:
     """The validator in a child process: results and refusals come back over
@@ -564,7 +840,7 @@ class TestIsolatedRun:
         )
 
         data = safetensors_bytes()
-        with pytest.raises(exceptions.NotCheckableError) as info:
+        with pytest.raises(exceptions.ValidatorFailedError) as info:
             export_runner.run_validator(
                 ".safetensors",
                 len(data),
@@ -574,6 +850,7 @@ class TestIsolatedRun:
                 0.001,
             )
         assert info.value.extra["detail"] == "check timed out"
+        assert info.value.code == "not_checkable"
 
 
 class TestBusy:
@@ -590,7 +867,7 @@ class TestBusy:
         assert error.extra["retry_after_seconds"] == 10
         assert records.reserved == []
         assert records.stored[-1].reason == "export_busy"
-        assert "export_busy" in export.UNCOUNTED_REFUSALS
+        assert "export_busy" not in export.COUNTED_REFUSALS
 
     def test_slot_is_held_during_reservation_and_check(
         self, env, bucket, records, tmp_path, monkeypatch

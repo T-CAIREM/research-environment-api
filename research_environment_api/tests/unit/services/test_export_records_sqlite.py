@@ -19,6 +19,7 @@ from research_environment_api.modules.sharing_management import (
 )
 from research_environment_api.modules.sharing_management.exceptions import (
     QuotaExceededError,
+    ValidationFailuresExceededError,
 )
 
 USER = "user@example.org"
@@ -41,13 +42,18 @@ def engine(mocker):
 
 @pytest.fixture
 def cfg(monkeypatch):
-    for name in ("MODEL_EXPORT_USER_LIMIT_BYTES", "MODEL_EXPORT_USER_REFUSAL_LIMIT"):
+    for name in (
+        "MODEL_EXPORT_USER_LIMIT_BYTES",
+        "MODEL_EXPORT_USER_REFUSAL_LIMIT",
+        "MODEL_EXPORT_VALIDATOR_FAILURE_LIMIT",
+    ):
         monkeypatch.delenv(name, raising=False)
     return replace(
         export_config.load(),
         user_limit_bytes=100,
         user_limit_count=0,
         user_refusal_limit=2,
+        validator_failure_limit=2,
         validation_slot_wait_seconds=5,
         validator_timeout_seconds=60,
         copy_allowance_seconds=600,
@@ -77,9 +83,16 @@ def store(**fields):
 class TestRefusalBudget:
     @pytest.mark.parametrize(
         "reason",
-        ["not_checkable", "quota_exceeded", "export_unavailable", "export_busy"],
+        [
+            "not_checkable",
+            "quota_exceeded",
+            "export_unavailable",
+            "export_busy",
+            "validator_failed",
+            "validation_failures_exceeded",
+        ],
     )
-    def test_reasons_that_reflect_our_limits_do_not_count(self, engine, cfg, reason):
+    def test_budget_counts_findings_only(self, engine, cfg, reason):
         for _ in range(3):
             store(decision="refused", reason=reason)
         export._check_refusal_budget(record(), cfg)
@@ -90,6 +103,68 @@ class TestRefusalBudget:
         store(decision="refused", reason=reason)
         with pytest.raises(QuotaExceededError):
             export._check_refusal_budget(record(), cfg)
+
+
+class TestFailureBudget:
+    """Checks that did not finish (stored reason validator_failed) are counted
+    per user per window, apart from the refusal budget."""
+
+    def fail(self, **fields):
+        store(decision="refused", reason=export.VALIDATOR_FAILURE, **fields)
+
+    def test_default_is_two_per_window(self, cfg):
+        assert export_config.load().validator_failure_limit == 2
+
+    def test_limit_reached(self, engine, cfg):
+        self.fail()
+        export._check_failure_budget(record(), cfg)
+        self.fail()
+        with pytest.raises(ValidationFailuresExceededError) as error:
+            export._check_failure_budget(record(), cfg)
+        assert error.value.status == 429
+        assert error.value.code == "validation_failures_exceeded"
+        # The refusal budget is separate.
+        export._check_refusal_budget(record(), cfg)
+
+    @pytest.mark.parametrize(
+        "reason", ["not_checkable", "content_refused", "signature_mismatch"]
+    )
+    def test_counts_only_validator_failures(self, engine, cfg, reason):
+        for _ in range(3):
+            store(decision="refused", reason=reason)
+        export._check_failure_budget(record(), cfg)
+
+    def test_per_user(self, engine, cfg):
+        self.fail(user_email="someone-else@example.org")
+        self.fail(user_email="someone-else@example.org")
+        export._check_failure_budget(record(), cfg)
+
+    def test_window(self, engine, cfg):
+        now = datetime.now(timezone.utc)
+        outside = now - timedelta(seconds=cfg.user_limit_window_seconds + 60)
+        self.fail(created_at=outside)
+        self.fail(created_at=outside)
+        export._check_failure_budget(record(), cfg)
+        # Retry once the older of the two failures in the window has left it.
+        self.fail(
+            created_at=now - timedelta(seconds=cfg.user_limit_window_seconds - 300)
+        )
+        self.fail(created_at=now - timedelta(seconds=10))
+        with pytest.raises(ValidationFailuresExceededError) as error:
+            export._check_failure_budget(record(), cfg)
+        assert 290 <= error.value.extra["retry_after_seconds"] <= 300
+
+    def test_zero_is_no_limit(self, engine, cfg):
+        for _ in range(5):
+            self.fail()
+        export._check_failure_budget(record(), replace(cfg, validator_failure_limit=0))
+
+    def test_failure_budget_exceeded_rows_are_not_failures(self, engine, cfg):
+        """The 429 answers themselves leave the count where it is."""
+        self.fail()
+        for _ in range(3):
+            store(decision="refused", reason="validation_failures_exceeded")
+        export._check_failure_budget(record(), cfg)
 
 
 class TestStalePending:

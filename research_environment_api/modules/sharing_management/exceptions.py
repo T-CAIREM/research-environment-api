@@ -94,3 +94,17 @@ class NotCheckableError(SharingError):
     code = "not_checkable"
     status = 422
     default_message = "This file could not be checked for export."
+
+
+class ValidatorFailedError(NotCheckableError):
+    """The check itself did not finish: it ran out of time or memory, or its
+    process ended without a result. The user sees ``not_checkable``; the
+    record stores ``record_reason`` so these can be counted per user."""
+
+    record_reason = "validator_failed"
+
+
+class ValidationFailuresExceededError(SharingError):
+    code = "validation_failures_exceeded"
+    status = 429
+    default_message = "Too many of your files could not be checked; try again later."

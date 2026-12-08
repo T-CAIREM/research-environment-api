@@ -2,10 +2,16 @@
 
 The child process parses; the parent does every read (ranged reads of the
 object version being exported) and answers the child's read requests over a
-pipe. The child runs with an address-space limit (RLIMIT_AS, where the
-platform supports it) and the parent stops it at a wall-clock timeout. A
-timeout, a crash or a memory error refuses the file as not_checkable. Batches
-of ranged reads (read_many) are fetched by the parent in parallel.
+pipe. Batches of ranged reads (read_many) are fetched by the parent in
+parallel. The parent serves at most ``Limits.read_budget_bytes`` bytes and
+``Limits.max_reads`` ranges per validation; a request beyond either refuses
+the file as not_checkable.
+
+The child runs with an address-space limit (RLIMIT_AS, where the platform
+supports it) and the parent stops it at a wall-clock timeout. A check that
+runs out of time or memory, or whose process ends without a result, raises
+ValidatorFailedError: not_checkable for the user, recorded as
+``validator_failed`` and counted towards the per-user failure budget.
 
 Where the platform has no address-space limit, the in-process bounds of the
 validators (Limits) still apply.
@@ -23,6 +29,7 @@ from research_environment_api.modules.sharing_management.exceptions import (
     NotCheckableError,
     SharingError,
     SignatureMismatchError,
+    ValidatorFailedError,
 )
 
 _ERRORS = {
@@ -32,6 +39,11 @@ _ERRORS = {
 }
 # Parallel ranged reads served to the child for one read_many request.
 READ_THREADS = 8
+
+TIMED_OUT = "check timed out"
+STOPPED = "check stopped"
+OUT_OF_MEMORY = "check ran out of memory"
+BAD_MESSAGE = "check sent an unknown message"
 
 
 def _limit_memory(memory_bytes: int) -> bool:
@@ -69,13 +81,47 @@ def _child(conn, extension: str, size: int, limits: dict, memory_bytes: int):
     except SharingError as error:
         conn.send(("refused", error.code, error.message, error.extra.get("detail")))
     except MemoryError:
-        conn.send(
-            ("refused", ContentRefusedError.code, None, "check ran out of memory")
-        )
+        conn.send(("failed", OUT_OF_MEMORY))
     except Exception as error:  # anything else is a refusal, never a pass
         conn.send(("refused", ContentRefusedError.code, None, type(error).__name__))
     finally:
         conn.close()
+
+
+class _Served:
+    """What the parent has handed to the child in one validation."""
+
+    def __init__(self, size: int, budget_bytes: int, max_reads: int):
+        self.size = size
+        self.budget_bytes = budget_bytes
+        self.max_reads = max_reads
+        self.bytes = 0
+        self.reads = 0
+
+    def ranges(self, message: tuple):
+        """The (start, end_inclusive) ranges a read request asks for, charged
+        to the totals; None when one lies outside the object. A request that
+        takes the totals past the read budget or the read count is refused."""
+        try:
+            if message[0] == "read":
+                _, start, end = message
+                ranges = [(start, end)]
+            else:
+                (_, ranges) = message
+                ranges = [(start, end) for start, end in ranges]
+            if not all(type(n) is int for r in ranges for n in r):
+                raise TypeError
+        except (TypeError, ValueError):
+            raise ValidatorFailedError(detail=BAD_MESSAGE)
+        if not all(0 <= start <= end < self.size for start, end in ranges):
+            return None
+        self.bytes += sum(end - start + 1 for start, end in ranges)
+        self.reads += len(ranges)
+        if self.bytes > self.budget_bytes:
+            raise NotCheckableError(detail="read budget exceeded")
+        if self.reads > self.max_reads:
+            raise NotCheckableError(detail="too many reads")
+        return ranges
 
 
 def _limits_dict(limits: export_validators.Limits) -> dict:
@@ -107,52 +153,50 @@ def run_validator(
     process.start()
     child.close()
     deadline = time.monotonic() + timeout_seconds
+    served = _Served(size, limits.read_budget_bytes, limits.max_reads)
     try:
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise NotCheckableError(detail="check timed out")
+                raise ValidatorFailedError(detail=TIMED_OUT)
             if not parent.poll(min(remaining, 0.5)):
                 if not process.is_alive() and not parent.poll():
-                    raise NotCheckableError(detail="check stopped")
+                    raise ValidatorFailedError(detail=STOPPED)
                 continue
             try:
                 message = parent.recv()
             except (EOFError, OSError):
-                raise NotCheckableError(detail="check stopped")
-            if message[0] == "read":
-                _, start, end = message
-                if not (0 <= start <= end < size):
+                raise ValidatorFailedError(detail=STOPPED)
+            kind = message[0] if isinstance(message, tuple) and message else None
+            if kind in ("read", "readmany"):
+                ranges = served.ranges(message)
+                if ranges is None:
                     parent.send(("refused", "read outside the object"))
                     continue
                 try:
-                    data = read_range(start, end)
+                    if len(ranges) == 1:
+                        data = [read_range(*ranges[0])]
+                    else:
+                        with ThreadPoolExecutor(max_workers=READ_THREADS) as pool:
+                            data = list(
+                                pool.map(lambda r: read_range(r[0], r[1]), ranges)
+                            )
                 except SharingError:
                     parent.send(("refused", "read failed"))
                     raise
-                parent.send(("data", data))
-            elif message[0] == "readmany":
-                ranges = message[1]
-                if not all(0 <= s <= e < size for s, e in ranges):
-                    parent.send(("refused", "read outside the object"))
-                    continue
-                try:
-                    with ThreadPoolExecutor(max_workers=READ_THREADS) as pool:
-                        data = list(pool.map(lambda r: read_range(r[0], r[1]), ranges))
-                except SharingError:
-                    parent.send(("refused", "read failed"))
-                    raise
-                parent.send(("data", data))
-            elif message[0] == "result":
+                parent.send(("data", data[0] if kind == "read" else data))
+            elif kind == "result" and len(message) == 3:
                 return export_validators.ValidationResult(message[1], message[2])
-            elif message[0] == "refused":
+            elif kind == "refused" and len(message) == 4:
                 _, code, text, detail = message
                 error_class = _ERRORS.get(code, ContentRefusedError)
                 raise error_class(text, detail=detail) if text else error_class(
                     detail=detail
                 )
+            elif kind == "failed" and message[1:] == (OUT_OF_MEMORY,):
+                raise ValidatorFailedError(detail=OUT_OF_MEMORY)
             else:
-                raise NotCheckableError(detail="check failed")
+                raise ValidatorFailedError(detail=BAD_MESSAGE)
     finally:
         if process.is_alive():
             process.kill()

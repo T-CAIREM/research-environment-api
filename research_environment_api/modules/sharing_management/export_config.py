@@ -4,8 +4,15 @@ values can change with a config roll and tests can set them per case.
 Every variable is optional; with none set the feature is off. Export runs
 only when MODEL_EXPORT_BUCKET is set AND the caller allow-list is enforced
 (API_CALLER_ALLOWLIST_MODE=enforce with API_ALLOWED_CALLERS non-empty).
+
+Numeric values are whole numbers. Sizes, durations and counts must be 1 or
+more. The limits that document 0 as "no limit" or "no wait" (ZERO_ALLOWED)
+accept 0. Anything else, and any malformed list entry, raises
+ConfigurationError when the configuration is loaded; export.py answers
+export_unavailable while it does.
 """
 
+import re
 import tempfile
 from dataclasses import dataclass
 from os import environ
@@ -29,20 +36,47 @@ DEFAULT_COPY_ALLOWANCE_SECONDS = 1800
 DEFAULT_MAX_READS = 20_000
 DEFAULT_VALIDATION_SLOT_WAIT_SECONDS = 5
 DEFAULT_VALIDATOR_TIMEOUT_SECONDS = 60
+DEFAULT_VALIDATOR_FAILURE_LIMIT = 2
 DEFAULT_TEXT_BUDGET_BYTES = 80 * 1024
 DEFAULT_ROW_LINES = 16
 DEFAULT_R_TABLE_ROWS = 100
 DEFAULT_MEMBER_INFLATE_MAX_BYTES = 256 * 1024**2
 
 
+# Settings for which 0 has a meaning: no limit (the per-user and per-bucket
+# limits, the validation slots) or no wait (the slot wait).
+ZERO_ALLOWED = (
+    "MODEL_EXPORT_USER_LIMIT_BYTES",
+    "MODEL_EXPORT_USER_LIMIT_COUNT",
+    "MODEL_EXPORT_USER_REFUSAL_LIMIT",
+    "MODEL_EXPORT_VALIDATOR_FAILURE_LIMIT",
+    "MODEL_EXPORT_BUCKET_LIMIT_BYTES",
+    "MODEL_EXPORT_VALIDATION_SLOTS",
+    "MODEL_EXPORT_VALIDATION_SLOT_WAIT_SECONDS",
+)
+
+
+class ConfigurationError(ValueError):
+    """A MODEL_EXPORT_* variable holds a value the setting does not accept."""
+
+
+def _number(name: str, raw: str, minimum: int) -> int:
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ConfigurationError(f"{name} must be a whole number, got {raw!r}")
+    if value < minimum:
+        raise ConfigurationError(f"{name} must be {minimum} or more, got {raw!r}")
+    return value
+
+
 def _int(name: str, default: int) -> int:
+    """The variable as a whole number: 1 or more, or 0 or more for the
+    settings in ZERO_ALLOWED. Unset or blank is the default."""
     raw = environ.get(name, "").strip()
     if not raw:
         return default
-    try:
-        return int(raw)
-    except ValueError:
-        raise ValueError(f"{name} must be an integer, got {raw!r}")
+    return _number(name, raw, 0 if name in ZERO_ALLOWED else 1)
 
 
 def normalise_extension(extension: str) -> str:
@@ -64,6 +98,7 @@ class ExportConfig:
     content_scan_bytes: int
     caller_check_enforced: bool = False
     user_refusal_limit: int = DEFAULT_USER_REFUSAL_LIMIT
+    validator_failure_limit: int = DEFAULT_VALIDATOR_FAILURE_LIMIT
     bucket_limit_bytes: int = DEFAULT_BUCKET_LIMIT_BYTES
     header_max_bytes: int = DEFAULT_HEADER_MAX_BYTES
     read_budget_bytes: int = DEFAULT_READ_BUDGET_BYTES
@@ -140,6 +175,9 @@ def load() -> ExportConfig:
         user_refusal_limit=_int(
             "MODEL_EXPORT_USER_REFUSAL_LIMIT", DEFAULT_USER_REFUSAL_LIMIT
         ),
+        validator_failure_limit=_int(
+            "MODEL_EXPORT_VALIDATOR_FAILURE_LIMIT", DEFAULT_VALIDATOR_FAILURE_LIMIT
+        ),
         bucket_limit_bytes=_int(
             "MODEL_EXPORT_BUCKET_LIMIT_BYTES", DEFAULT_BUCKET_LIMIT_BYTES
         ),
@@ -171,8 +209,12 @@ def load() -> ExportConfig:
             "MODEL_EXPORT_COPY_ALLOWANCE_SECONDS", DEFAULT_COPY_ALLOWANCE_SECONDS
         ),
         max_reads=_int("MODEL_EXPORT_MAX_READS", DEFAULT_MAX_READS),
-        extra_safetensors_dtypes=_pairs("MODEL_EXPORT_SAFETENSORS_EXTRA_DTYPES", 2),
-        extra_ggml_types=_pairs("MODEL_EXPORT_GGUF_EXTRA_TYPES", 3),
+        extra_safetensors_dtypes=_entries(
+            "MODEL_EXPORT_SAFETENSORS_EXTRA_DTYPES", "NAME:bits", _DTYPE_NAME
+        ),
+        extra_ggml_types=_entries(
+            "MODEL_EXPORT_GGUF_EXTRA_TYPES", "id:block_elements:block_bytes", _TYPE_ID
+        ),
         validation_lock_dir=(
             environ.get("MODEL_EXPORT_VALIDATION_LOCK_DIR", "").strip()
             or tempfile.gettempdir()
@@ -189,19 +231,26 @@ def load() -> ExportConfig:
     )
 
 
-def _pairs(name: str, width: int) -> tuple:
-    """ "A:1,B:2" -> (("A", 1), ("B", 2)); entries of ``width`` colon-separated
-    parts, the first kept as text, the rest as integers."""
-    out = []
+_DTYPE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]*\Z")
+_TYPE_ID = re.compile(r"[0-9]+\Z")
+
+
+def _entries(name: str, shape: str, key: "re.Pattern") -> tuple:
+    """ "A:1,B:2" -> (("A", 1), ("B", 2)). Each entry has the colon-separated
+    parts of ``shape``: a key matching ``key``, kept as text and given once,
+    then whole numbers of 1 or more."""
+    width = len(shape.split(":"))
+    out = {}
     for item in (environ.get(name) or "").split(","):
-        parts = [p.strip() for p in item.split(":")]
-        if len(parts) != width or not all(parts):
+        if not item.strip():
             continue
-        try:
-            out.append((parts[0], *[int(p) for p in parts[1:]]))
-        except ValueError:
-            raise ValueError(f"{name} entries must be NAME:number, got {item!r}")
-    return tuple(out)
+        parts = [p.strip() for p in item.split(":")]
+        if len(parts) != width or not key.match(parts[0]) or parts[0] in out:
+            raise ConfigurationError(f"{name} entries must be {shape}, got {item!r}")
+        out[parts[0]] = tuple(
+            _number(f"{name} entry {item!r}", p, 1) for p in parts[1:]
+        )
+    return tuple((k, *numbers) for k, numbers in out.items())
 
 
 def _text_budgets() -> tuple:
@@ -217,18 +266,10 @@ def _text_budgets() -> tuple:
             continue
         name, sep, value = (p.strip() for p in item.partition("="))
         if not sep or name not in budgets:
-            raise ValueError(
+            raise ConfigurationError(
                 f"MODEL_EXPORT_TEXT_BUDGETS entries must be format=bytes, got {item!r}"
             )
-        try:
-            budget = int(value)
-        except ValueError:
-            budget = 0
-        if budget <= 0:
-            raise ValueError(
-                f"MODEL_EXPORT_TEXT_BUDGETS values must be positive, got {item!r}"
-            )
-        budgets[name] = budget
+        budgets[name] = _number(f"MODEL_EXPORT_TEXT_BUDGETS entry {item!r}", value, 1)
     return tuple(budgets.items())
 
 
