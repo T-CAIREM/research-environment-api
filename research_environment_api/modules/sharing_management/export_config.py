@@ -29,6 +29,10 @@ DEFAULT_COPY_ALLOWANCE_SECONDS = 1800
 DEFAULT_MAX_READS = 20_000
 DEFAULT_VALIDATION_SLOT_WAIT_SECONDS = 5
 DEFAULT_VALIDATOR_TIMEOUT_SECONDS = 60
+DEFAULT_TEXT_BUDGET_BYTES = 80 * 1024
+DEFAULT_ROW_LINES = 16
+DEFAULT_R_TABLE_ROWS = 100
+DEFAULT_MEMBER_INFLATE_MAX_BYTES = 256 * 1024**2
 
 
 def _int(name: str, default: int) -> int:
@@ -74,6 +78,11 @@ class ExportConfig:
     extra_safetensors_dtypes: tuple = ()
     extra_ggml_types: tuple = ()
     model_modules: tuple = ()
+    text_budget_bytes: int = DEFAULT_TEXT_BUDGET_BYTES
+    text_budgets: tuple = ()
+    row_lines: int = DEFAULT_ROW_LINES
+    r_table_rows: int = DEFAULT_R_TABLE_ROWS
+    member_inflate_max_bytes: int = DEFAULT_MEMBER_INFLATE_MAX_BYTES
 
     @property
     def enabled(self) -> bool:
@@ -168,6 +177,15 @@ def load() -> ExportConfig:
             environ.get("MODEL_EXPORT_VALIDATION_LOCK_DIR", "").strip()
             or tempfile.gettempdir()
         ),
+        text_budget_bytes=_int(
+            "MODEL_EXPORT_TEXT_BUDGET_BYTES", DEFAULT_TEXT_BUDGET_BYTES
+        ),
+        text_budgets=_text_budgets(),
+        row_lines=_int("MODEL_EXPORT_ROW_LINES", DEFAULT_ROW_LINES),
+        r_table_rows=_int("MODEL_EXPORT_R_TABLE_ROWS", DEFAULT_R_TABLE_ROWS),
+        member_inflate_max_bytes=_int(
+            "MODEL_EXPORT_MEMBER_INFLATE_MAX_BYTES", DEFAULT_MEMBER_INFLATE_MAX_BYTES
+        ),
     )
 
 
@@ -184,6 +202,34 @@ def _pairs(name: str, width: int) -> tuple:
         except ValueError:
             raise ValueError(f"{name} entries must be NAME:number, got {item!r}")
     return tuple(out)
+
+
+def _text_budgets() -> tuple:
+    """Per-format text budgets: the built-in table with any entries of
+    MODEL_EXPORT_TEXT_BUDGETS ("format=bytes,...") in place of its values."""
+    from research_environment_api.modules.sharing_management.export_validators import (
+        DEFAULT_TEXT_BUDGETS,
+    )
+
+    budgets = dict(DEFAULT_TEXT_BUDGETS)
+    for item in (environ.get("MODEL_EXPORT_TEXT_BUDGETS") or "").split(","):
+        if not item.strip():
+            continue
+        name, sep, value = (p.strip() for p in item.partition("="))
+        if not sep or name not in budgets:
+            raise ValueError(
+                f"MODEL_EXPORT_TEXT_BUDGETS entries must be format=bytes, got {item!r}"
+            )
+        try:
+            budget = int(value)
+        except ValueError:
+            budget = 0
+        if budget <= 0:
+            raise ValueError(
+                f"MODEL_EXPORT_TEXT_BUDGETS values must be positive, got {item!r}"
+            )
+        budgets[name] = budget
+    return tuple(budgets.items())
 
 
 def _modules() -> tuple:
@@ -209,4 +255,9 @@ def validator_limits(cfg: "ExportConfig"):
         model_modules=cfg.model_modules,
         extra_safetensors_dtypes=cfg.extra_safetensors_dtypes,
         extra_ggml_types=cfg.extra_ggml_types,
+        text_budget_bytes=cfg.text_budget_bytes,
+        text_budgets=cfg.text_budgets or Limits().text_budgets,
+        row_lines=cfg.row_lines,
+        r_table_rows=cfg.r_table_rows,
+        member_inflate_max_bytes=cfg.member_inflate_max_bytes,
     )
