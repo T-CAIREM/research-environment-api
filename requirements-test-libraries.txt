@@ -1,0 +1,35 @@
+# Model libraries for the generated-file tests of the export validators
+# (scripts/generate_export_fixtures.py, run by test_generated_files in
+# research_environment_api/tests/unit/modules/test_export_genuine_files.py).
+#
+# Test-only and optional: not part of requirements.txt or the image. Install
+# into its own environment (the versions differ from the application's pins):
+#
+#     pip install -r requirements-test-libraries.txt
+#     python -m pytest --noconftest \
+#         "research_environment_api/tests/unit/modules/test_export_genuine_files.py::test_generated_files[torch_files]"
+#
+# Run one generator per process, as .github/workflows/export-generated-files.yml
+# does.
+#
+# Python 3.11. CPU builds of PyTorch come from the PyTorch CPU index.
+--extra-index-url https://download.pytorch.org/whl/cpu
+
+pytest==9.0.2
+
+gguf==0.19.0
+h5py==3.14.0
+joblib==1.6.0
+keras==3.16.0
+lightgbm==4.7.0
+lz4==4.4.5
+numpy==2.4.6
+onnx==1.23.2
+onnxscript==0.7.2
+pandas==3.1.2
+safetensors==0.8.0
+scikit-learn==1.9.1
+skl2onnx==1.20.0
+tensorflow==2.22.0
+torch==2.15.0
+xgboost==3.2.0

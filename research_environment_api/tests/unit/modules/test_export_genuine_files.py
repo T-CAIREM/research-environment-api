@@ -146,5 +146,11 @@ def test_generated_files(generator, tmp_path):
             if kind == "model":
                 assert validator.validate(reader, v.Limits()), path.name
             else:
-                with pytest.raises(SharingError):
+                with pytest.raises(SharingError) as refusal:
                     validator.validate(reader, v.Limits())
+                # Refused as a finding about the file, by its code.
+                assert refusal.value.code in (
+                    "content_refused",
+                    "signature_mismatch",
+                    "format_not_allowed",
+                ), (path.name, refusal.value.code)

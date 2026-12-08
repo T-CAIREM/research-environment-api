@@ -44,7 +44,12 @@ def torch_files(root):
     m = Small()
     torch.save(m.state_dict(), _out(root, "model", "torch_state_dict.pt"))
     torch.save(m.state_dict(), _out(root, "model", "torch_state_dict.pth"))
-    torch.save(m, _out(root, "model", "torch_full_module.pt"))
+    # A whole module is saved by reference to its class, so this one is built
+    # from the library's own classes.
+    torch.save(
+        nn.Sequential(nn.Linear(8, 16), nn.ReLU(), nn.Linear(16, 2)),
+        _out(root, "model", "torch_full_module.pt"),
+    )
     torch.save(
         {
             "epoch": 1,
