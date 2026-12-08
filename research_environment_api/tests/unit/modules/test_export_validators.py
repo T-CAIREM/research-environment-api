@@ -1357,8 +1357,12 @@ def test_check_summary_says_what_was_not_read():
     assert summary["fully_checked"] is False
     assert summary["payload_bytes"] == size
     assert 0 < summary["payload_checked_bytes"] < size
-    assert summary["unchecked"][0].startswith("numeric payload read in part")
+    assert summary["unchecked"][0]["code"] == "payload_partly_read"
+    assert summary["unchecked"][0]["text"].startswith("numeric payload read in part")
     torch = (FIXTURES / "model" / "torch_state_dict.pt").read_bytes()
     summary = v.validator_for(".pt").validate(v.ObjectReader.from_bytes(torch)).summary
-    assert "zip CRC of the tensor data members" in summary["unchecked"]
+    assert {
+        "code": "zip_crc_tensor_members",
+        "text": "zip CRC of the tensor data members",
+    } in summary["unchecked"]
     assert summary["fully_checked"] is False

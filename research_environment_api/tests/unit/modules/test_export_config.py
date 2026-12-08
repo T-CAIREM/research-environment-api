@@ -38,6 +38,7 @@ NUMERIC = (
     "MODEL_EXPORT_HELD_COPY_ALLOWANCE_SECONDS",
     "MODEL_EXPORT_UNRELEASED_COPY_DAYS",
     "MODEL_EXPORT_RELEASED_LINK_WINDOW_SECONDS",
+    "MODEL_EXPORT_REQUEST_BUDGET_SECONDS",
 )
 ZERO_ALLOWED = (
     "MODEL_EXPORT_USER_LIMIT_BYTES",
@@ -176,11 +177,9 @@ class TestExtraEntries:
         ("hold_all", "hold_all"),
         ("AUTO", "auto"),
         ("auto ", "auto"),
-        ("hold-all", "hold_all"),
-        ("off", "hold_all"),
     ],
 )
-def test_release_mode_holds_unless_auto(monkeypatch, value, mode):
+def test_release_mode(monkeypatch, value, mode):
     if value is None:
         monkeypatch.delenv("MODEL_EXPORT_RELEASE_MODE", raising=False)
     else:
@@ -190,6 +189,32 @@ def test_release_mode_holds_unless_auto(monkeypatch, value, mode):
     assert cfg.holds_for_release == (mode == "hold_all")
 
 
+@pytest.mark.parametrize("value", ["hold-all", "off", "manual"])
+def test_invalid_release_mode_turns_export_off(monkeypatch, value):
+    monkeypatch.setenv("MODEL_EXPORT_RELEASE_MODE", value)
+    with pytest.raises(export_config.ConfigurationError):
+        export_config.load()
+
+
 def test_staff_list(monkeypatch):
     monkeypatch.setenv("MODEL_EXPORT_STAFF", " Reviewer@Example.org, ,b@example.org")
     assert export_config.load().staff == ("b@example.org", "reviewer@example.org")
+
+
+@pytest.mark.parametrize(
+    "value", ["reviewer", "a@b", "a b@example.org", "@example.org"]
+)
+def test_malformed_staff_entry_turns_export_off(monkeypatch, value):
+    monkeypatch.setenv("MODEL_EXPORT_STAFF", f"ok@example.org,{value}")
+    with pytest.raises(export_config.ConfigurationError):
+        export_config.load()
+
+
+def test_validation_fits_the_request_budget(monkeypatch):
+    monkeypatch.setenv("MODEL_EXPORT_VALIDATOR_TIMEOUT_SECONDS", "60")
+    monkeypatch.setenv("MODEL_EXPORT_VALIDATION_SLOT_WAIT_SECONDS", "5")
+    cfg = export_config.load()
+    assert cfg.request_budget_seconds == 45
+    assert cfg.validation_timeout_seconds == 35
+    monkeypatch.setenv("MODEL_EXPORT_VALIDATOR_TIMEOUT_SECONDS", "20")
+    assert export_config.load().validation_timeout_seconds == 20

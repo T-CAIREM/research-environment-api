@@ -362,14 +362,20 @@ REVIEW = dict(
 
 
 def test_staff_routes(api, mocker, release_module):
-    listing = mocker.patch.object(release_module, "staff_list", return_value=[REVIEW])
+    listing = mocker.patch.object(
+        release_module,
+        "staff_list",
+        return_value={"exports": [REVIEW], "total": 7, "next_cursor": "c2"},
+    )
     response = api.get(
         "/sharing/export/review?staff_email=s@example.org&state=released&limit=5",
         headers=AUTH,
     )
     assert response.status_code == 200
-    assert response.get_json()["exports"][0]["user_email"] == "u@example.org"
-    listing.assert_called_once_with("s@example.org", "released", 5)
+    body = response.get_json()
+    assert body["exports"][0]["user_email"] == "u@example.org"
+    assert body["total"] == 7 and body["next_cursor"] == "c2"
+    listing.assert_called_once_with("s@example.org", "released", 5, None)
 
     mocker.patch.object(release_module, "staff_get", return_value=REVIEW)
     response = api.get(
@@ -397,7 +403,7 @@ def test_staff_routes(api, mocker, release_module):
         headers=AUTH,
     )
     assert response.status_code == 200
-    deny.assert_called_once_with("s@example.org", "id-9", "policy", None)
+    deny.assert_called_once_with("s@example.org", "id-9", "policy", None, None)
 
     mocker.patch.object(
         release_module,

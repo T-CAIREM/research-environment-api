@@ -78,7 +78,13 @@ def hold(env, engine, bucket, copies, monkeypatch, mocker):
     def export_bucket(name):
         if name == bucket.name:
             source = MagicMock()
-            source.blob.side_effect = lambda object_name: bucket.blobs[object_name]
+            # A blob reference, as storage returns it without reading.
+            source.blob.side_effect = lambda object_name: bucket.blobs.get(
+                object_name
+            ) or MagicMock(name=object_name)
+            source.get_blob.side_effect = lambda object_name: bucket.blobs.get(
+                object_name
+            )
             return source
         assert name == EXPORT_BUCKET
         holder = MagicMock()
@@ -88,7 +94,9 @@ def hold(env, engine, bucket, copies, monkeypatch, mocker):
 
         def get_blob(object_name, generation=None):
             copy = copies.get(object_name)
-            if copy is None or copy.generation != generation:
+            if copy is None or copy.generation is None:
+                return None  # a rewrite that never finished leaves no object
+            if generation is not None and copy.generation != generation:
                 return None
             return copy
 
@@ -98,8 +106,8 @@ def hold(env, engine, bucket, copies, monkeypatch, mocker):
     env.bucket.side_effect = export_bucket
     # The copy task runs at once, as Celery's eager mode would.
     mocker.patch(
-        "research_environment_api.background.tasks.copy_held_export.delay",
-        side_effect=lambda export_id: export_release.complete_copy(export_id),
+        "research_environment_api.background.tasks.copy_held_export.apply_async",
+        side_effect=lambda args, **options: export_release.complete_copy(args[0]),
     )
     return env
 
@@ -205,8 +213,10 @@ class TestHold:
     def test_hold_is_the_default(self, hold, bucket, engine, monkeypatch):
         monkeypatch.delenv("MODEL_EXPORT_RELEASE_MODE")
         assert held(bucket)["state"] == "checking"
+        # Any other value is invalid: export is off, nothing is recorded.
         monkeypatch.setenv("MODEL_EXPORT_RELEASE_MODE", "automatic")
-        assert held(bucket, path="models/b.safetensors")["state"] == "checking"
+        with pytest.raises(exceptions.ExportUnavailableError):
+            held(bucket, path="models/b.safetensors")
 
 
 class TestReview:
@@ -240,12 +250,17 @@ class TestReview:
         with pytest.raises(exceptions.SelfReleaseError):
             export_release.release(OWNER.upper(), export_id)
 
-    def test_same_username_is_the_same_person(self, hold, bucket, monkeypatch):
+    def test_reviewer_is_compared_by_identity(self, hold, bucket, monkeypatch):
+        """Same rule as everywhere (identities.same_identity): case and
+        spaces do not matter; an address in another domain is another
+        user."""
         export_id = held(bucket)["export_id"]
+        monkeypatch.setenv("MODEL_EXPORT_STAFF", f" {OWNER.upper()} ")
+        with pytest.raises(exceptions.SelfReleaseError):
+            export_release.release(f" {OWNER.title()} ", export_id)
         alias = OWNER.split("@")[0] + "@another.example"
         monkeypatch.setenv("MODEL_EXPORT_STAFF", alias)
-        with pytest.raises(exceptions.SelfReleaseError):
-            export_release.release(alias, export_id)
+        assert export_release.release(alias, export_id)["state"] == "released"
 
     def test_deny(self, hold, bucket, engine, caplog_events):
         export_id = held(bucket)["export_id"]
@@ -320,9 +335,9 @@ class TestReview:
     def test_inspection_link_is_recorded(self, hold, bucket, engine, copies):
         export_id = held(bucket)["export_id"]
         link = export_release.inspect(STAFF, export_id)
-        assert link["expires_in"] == 300
+        assert link["expires_in"] == 4 * 3600
         assert next(iter(copies.values())).signed["expiration"] == timedelta(
-            seconds=300
+            seconds=4 * 3600
         )
         (action,) = rows(engine, models.ExportActionRecord)
         assert (action.action, action.actor) == ("inspect", STAFF)
@@ -332,18 +347,29 @@ class TestReview:
         first = held(bucket, path="models/a.safetensors")["export_id"]
         second = held(bucket, path="models/b.safetensors")["export_id"]
         listed = export_release.staff_list(STAFF, None)
-        assert [v["export_id"] for v in listed] == [first, second]
-        view = listed[0]
+        assert listed["total"] == 2 and listed["next_cursor"] is None
+        assert [v["export_id"] for v in listed["exports"]] == [first, second]
+        page = export_release.staff_list(STAFF, None, limit=1)
+        assert page["total"] == 2
+        assert [v["export_id"] for v in page["exports"]] == [first]
+        rest = export_release.staff_list(STAFF, None, 1, page["next_cursor"])
+        assert [v["export_id"] for v in rest["exports"]] == [second]
+        assert rest["next_cursor"] is None
+        view = listed["exports"][0]
         assert view["user_email"] == OWNER
         assert view["check_summary"]["payload_result"] == "no text found"
         assert view["history"]["pending_release"] == 2
         assert view["crc32c"] == "crc==" and view["object_generation"] == GENERATION
         export_release.release(STAFF, first)
-        assert [v["export_id"] for v in export_release.staff_list(STAFF, None)] == [
-            second
-        ]
-        released = export_release.staff_list(STAFF, "released")
+        pending = export_release.staff_list(STAFF, None)["exports"]
+        assert [v["export_id"] for v in pending] == [second]
+        released = export_release.staff_list(STAFF, "released")["exports"]
         assert [v["export_id"] for v in released] == [first]
+        with pytest.raises(exceptions.NotPendingError) as error:
+            export_release.deny(STAFF, first, "policy")
+        assert error.value.extra["state"] == "released"
+        assert error.value.extra["reviewed_by"] == STAFF
+        assert error.value.extra["decided_at"]
 
     def test_requester_list(self, hold, bucket):
         export_id = held(bucket)["export_id"]
@@ -366,10 +392,10 @@ class TestExpiry:
         assert export_release.expire_holds() == 1
         assert rows(engine)[0].decision == "expired"
         (action,) = rows(engine, models.ExportActionRecord)
-        assert (action.action, action.actor) == ("expire", "system")
+        assert (action.action, action.actor) == ("expire_hold", "system")
         assert [e["transition"] for e in events(caplog_events)] == [
             "requested",
-            "expired",
+            "hold_expired",
         ]
         with pytest.raises(exceptions.NotPendingError):
             export_release.release(STAFF, export_id)
@@ -416,8 +442,9 @@ class TestLinkAfterRelease:
 
     def test_missing_audit_copy(self, released, copies):
         copies.clear()
-        with pytest.raises(exceptions.ExportUnavailableError):
+        with pytest.raises(exceptions.CopyDeletedError) as error:
             export_release.issue_link(released, OWNER)
+        assert error.value.status == 410
 
     def test_pending_request_has_no_link(self, hold, bucket):
         export_id = held(bucket)["export_id"]
@@ -431,7 +458,7 @@ class TestCopyTask:
     def queued(self, hold, mocker):
         """The copy task is queued but not run."""
         return mocker.patch(
-            "research_environment_api.background.tasks.copy_held_export.delay"
+            "research_environment_api.background.tasks.copy_held_export.apply_async"
         )
 
     def test_request_is_checking_until_the_copy_is_made(
@@ -439,7 +466,8 @@ class TestCopyTask:
     ):
         result = held(bucket)
         assert result["state"] == "checking"
-        queued.assert_called_once_with(result["export_id"])
+        assert queued.call_args.kwargs["args"] == [result["export_id"]]
+        assert queued.call_args.kwargs["queue"] == "celery"
         assert not copies
         mine = export_release.get_request(result["export_id"], OWNER)
         assert mine["state"] == "checking"
@@ -479,7 +507,7 @@ class TestCopyTask:
 
     def test_queue_failure_refuses_the_request(self, hold, bucket, engine, mocker):
         mocker.patch(
-            "research_environment_api.background.tasks.copy_held_export.delay",
+            "research_environment_api.background.tasks.copy_held_export.apply_async",
             side_effect=RuntimeError("broker down"),
         )
         with pytest.raises(exceptions.ExportUnavailableError):
@@ -542,5 +570,261 @@ class TestReleasedLinkWindow:
         assert error.value.extra["state"] == "expired"
         assert rows(engine)[0].decision == "expired"
         actions = sorted(a.action for a in rows(engine, models.ExportActionRecord))
-        assert actions == ["expire", "link", "release"]
-        assert [e["transition"] for e in events(caplog_events)][-1] == "expired"
+        assert actions == ["expire_link_window", "link", "release"]
+        assert [e["transition"] for e in events(caplog_events)][-1] == (
+            "link_window_expired"
+        )
+
+
+class TestRealResponses:
+    """The route answers built from what export_object returns."""
+
+    @pytest.fixture
+    def api(self, client, mocker):
+        from research_environment_api.web import decorators
+
+        mocker.patch.object(
+            decorators.id_token,
+            "verify_oauth2_token",
+            return_value={
+                "aud": decorators.AUDIENCE,
+                "email": "portal@example.org",
+                "email_verified": True,
+                "sub": "1",
+            },
+        )
+        mocker.patch("research_environment_api.web.app.persist_apispec")
+        return client
+
+    def body(self):
+        return {
+            "bucket_name": "shared-bucket-us-central1-abcde",
+            "full_path": PATH,
+            "user_email": OWNER,
+        }
+
+    def test_fresh_hold_and_repeat_answer_202_checking(
+        self, hold, bucket, engine, mocker, api
+    ):
+        add(bucket, PATH, safetensors_bytes())
+        queued = mocker.patch(
+            "research_environment_api.background.tasks.copy_held_export.apply_async"
+        )
+        auth = {"Authorization": "Bearer t"}
+        first = api.post("/sharing/bucket/export", json=self.body(), headers=auth)
+        assert first.status_code == 202
+        body = first.get_json()
+        assert body["state"] == "checking" and body["code"] == "export_checking"
+        assert "signed_url" not in body
+        again = api.post("/sharing/bucket/export", json=self.body(), headers=auth)
+        assert again.status_code == 202
+        assert again.get_json()["code"] == "export_checking"
+        assert again.get_json()["export_id"] == body["export_id"]
+        assert queued.call_count == 1
+        export_release.complete_copy(body["export_id"])
+        held_again = api.post("/sharing/bucket/export", json=self.body(), headers=auth)
+        assert held_again.status_code == 202
+        assert held_again.get_json()["code"] == "export_held"
+        status = api.get(
+            f"/sharing/export/requests/{body['export_id']}",
+            query_string={"user_email": OWNER},
+            headers=auth,
+        )
+        assert status.status_code == 200
+        assert status.get_json()["state"] == "pending_release"
+
+    def test_denied_generation_answers_409_with_the_denied_record(
+        self, hold, bucket, engine, api
+    ):
+        export_id = held(bucket)["export_id"]
+        export_release.deny(
+            STAFF, export_id, "contains_data", note="internal", requester_note="rows"
+        )
+        before = len(rows(engine))
+        response = api.post(
+            "/sharing/bucket/export",
+            json=self.body(),
+            headers={"Authorization": "Bearer t"},
+        )
+        assert response.status_code == 409
+        body = response.get_json()
+        assert body["error"] == "export_denied" and body["export_id"] == export_id
+        assert body["deny_reason"] == "contains_data" and body["deny_note"] == "rows"
+        assert len(rows(engine)) == before
+
+    def test_routes_before_the_migration(self, hold, api, mocker):
+        from sqlalchemy.exc import ProgrammingError
+
+        mocker.patch.object(
+            core_app,
+            "database_session",
+            side_effect=ProgrammingError("select", {}, Exception("no column")),
+        )
+        auth = {"Authorization": "Bearer t"}
+        for response in (
+            api.get(f"/sharing/export/requests?user_email={OWNER}", headers=auth),
+            api.get(f"/sharing/export/review?staff_email={STAFF}", headers=auth),
+            api.post(
+                "/sharing/export/review/00000000-0000-0000-0000-000000000001/release",
+                json={"staff_email": STAFF},
+                headers=auth,
+            ),
+        ):
+            assert response.status_code == 503
+            assert response.get_json()["error"] == "export_unavailable"
+
+
+class TestCopyIdempotence:
+    @pytest.fixture
+    def queued(self, hold, mocker):
+        return mocker.patch(
+            "research_environment_api.background.tasks.copy_held_export.apply_async"
+        )
+
+    def reset_to_checking(self, engine):
+        with Session(engine) as session, session.begin():
+            row = session.query(models.ExportRecord).one()
+            row.decision = "pending"
+            row.export_object = None
+            row.export_generation = None
+
+    def test_duplicate_delivery_after_a_completed_copy(
+        self, queued, bucket, engine, copies, caplog_events
+    ):
+        export_id = held(bucket)["export_id"]
+        assert export_release.complete_copy(export_id) == "pending_release"
+        (copy,) = copies.values()
+        assert copy.metadata == {
+            "export_id": export_id,
+            "source_generation": str(GENERATION),
+            "source_crc32c": "crc==",
+            "format": "safetensors",
+        }
+        assert "user_email" not in copy.metadata
+        calls = len(copy.rewrite_calls)
+        # Delivered again: nothing to do.
+        assert export_release.complete_copy(export_id) == "pending_release"
+        # The worker died after the copy, before the record was written.
+        self.reset_to_checking(engine)
+        assert export_release.complete_copy(export_id) == "pending_release"
+        assert len(copy.rewrite_calls) == calls
+        assert rows(engine)[0].export_object == copy.name
+        assert [e["transition"] for e in events(caplog_events)].count("requested") == 2
+
+    def test_source_deleted_before_the_copy(
+        self, queued, bucket, engine, caplog_events
+    ):
+        from google.api_core import exceptions as google_exceptions
+
+        from research_environment_api.tests.unit.services.test_export_service import (
+            FakeCopy,
+        )
+
+        export_id = held(bucket)["export_id"]
+        del bucket.blobs[PATH]
+        original = FakeCopy.rewrite
+
+        def gone(self, source, token=None, **kwargs):
+            raise google_exceptions.PreconditionFailed("source")
+
+        FakeCopy.rewrite = gone
+        try:
+            assert export_release.complete_copy(export_id) == "refused"
+        finally:
+            FakeCopy.rewrite = original
+        (row,) = rows(engine)
+        assert (row.decision, row.reason, row.detail) == (
+            "refused",
+            "not_found",
+            "source deleted",
+        )
+        assert [e["transition"] for e in events(caplog_events)] == ["copy_failed"]
+        actions = [a.action for a in rows(engine, models.ExportActionRecord)]
+        assert actions == ["copy_failed"]
+
+    def test_record_moved_on_during_the_copy(self, queued, bucket, engine, mocker):
+        export_id = held(bucket)["export_id"]
+        original = export.copy_name
+
+        def refuse_meanwhile(record):
+            with Session(engine) as session, session.begin():
+                session.query(models.ExportRecord).one().decision = "refused"
+            return original(record)
+
+        mocker.patch.object(export, "copy_name", side_effect=refuse_meanwhile)
+        assert export_release.complete_copy(export_id) == "moved"
+        assert rows(engine)[0].decision == "refused"
+
+    def test_stalled_copy_is_queued_once_then_refused(
+        self, queued, bucket, engine, monkeypatch, caplog_events
+    ):
+        export_id = held(bucket)["export_id"]
+        monkeypatch.setenv("MODEL_EXPORT_HELD_COPY_ALLOWANCE_SECONDS", "60")
+        assert export_release.sweep_stale_copies() == 0  # not stalled yet
+        with Session(engine) as session, session.begin():
+            row = session.query(models.ExportRecord).one()
+            row.created_at = datetime.now(timezone.utc) - timedelta(seconds=120)
+        assert export_release.sweep_stale_copies() == 1
+        assert queued.call_count == 2  # the first queueing and the re-queue
+        assert export_release.sweep_stale_copies() == 0  # re-queued recently
+        with Session(engine) as session, session.begin():
+            action = session.query(models.ExportActionRecord).one()
+            action.created_at = datetime.now(timezone.utc) - timedelta(seconds=120)
+        assert export_release.sweep_stale_copies() == 1
+        (row,) = rows(engine)
+        assert (row.decision, row.reason) == ("refused", "copy_not_completed")
+        assert [e["transition"] for e in events(caplog_events)] == [
+            "copy_requeued",
+            "copy_failed",
+        ]
+        view = export_release.get_request(export_id, OWNER)
+        assert view["state"] == "refused" and view["error"] == "copy_not_completed"
+
+
+class TestPortalPoints:
+    def test_requester_sees_only_the_requester_note(self, hold, bucket):
+        export_id = held(bucket)["export_id"]
+        staff = export_release.deny(
+            STAFF, export_id, "policy", note="internal", requester_note="for you"
+        )
+        assert staff["review_note"] == "internal" and staff["deny_note"] == "for you"
+        mine = export_release.get_request(export_id, OWNER)
+        assert mine["deny_note"] == "for you"
+        assert "review_note" not in mine and "internal" not in json.dumps(mine)
+
+    def test_inspection_only_while_waiting_or_released(self, hold, bucket, copies):
+        export_id = held(bucket)["export_id"]
+        export_release.deny(STAFF, export_id, "policy")
+        with pytest.raises(exceptions.NotInspectableError) as error:
+            export_release.inspect(STAFF, export_id)
+        assert error.value.extra["state"] == "denied"
+        second = held(bucket, path="models/b.safetensors")["export_id"]
+        copies.clear()
+        with pytest.raises(exceptions.CopyDeletedError) as error:
+            export_release.inspect(STAFF, second)
+        assert error.value.status == 410
+
+    def test_status_read_makes_no_cloud_call(self, hold, bucket, env):
+        export_id = held(bucket)["export_id"]
+        env.reset_mock()
+        assert export_release.get_request(export_id, OWNER)["state"] == (
+            "pending_release"
+        )
+        assert env.mock_calls == []
+
+    def test_matching_request_under_the_lock(self, hold, bucket, engine):
+        """A second first request that passed the unlocked look-up is
+        answered from the first one inside the locked reservation."""
+        held(bucket)
+        cfg = export._load_config()
+        twin = export._Record(
+            export_id=__import__("uuid").uuid4(),
+            user_email=OWNER.upper(),
+            bucket_name="shared-bucket-us-central1-abcde",
+            object_name=PATH,
+            object_generation=GENERATION,
+            size_bytes=10,
+        )
+        existing = export._reserve(twin, cfg)
+        assert existing is not None and existing.decision == "pending_release"
+        assert len(rows(engine)) == 1

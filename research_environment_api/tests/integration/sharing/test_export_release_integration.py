@@ -26,6 +26,7 @@ from research_environment_api.modules.sharing_management.exceptions import (
 
 USER = "hold-user@example.com"
 STAFF = "hold-staff@example.com"
+SECOND_STAFF = "hold-staff-2@example.com"
 
 
 @pytest.fixture
@@ -36,7 +37,7 @@ def sessions(app, db_engine, mocker, monkeypatch):
     monkeypatch.setenv("MODEL_EXPORT_BUCKET", "audit-bucket")
     monkeypatch.setenv("API_CALLER_ALLOWLIST_MODE", "enforce")
     monkeypatch.setenv("API_ALLOWED_CALLERS", "portal@example.com")
-    monkeypatch.setenv("MODEL_EXPORT_STAFF", f"{STAFF},{USER}")
+    monkeypatch.setenv("MODEL_EXPORT_STAFF", f"{STAFF},{SECOND_STAFF},{USER}")
     monkeypatch.setenv("MODEL_EXPORT_RELEASE_MODE", "hold_all")
     yield
     with Session(db_engine) as session, session.begin():
@@ -170,3 +171,125 @@ def test_staff_and_requester_routes(sessions, client):
     assert states[export_id] == "released"
     other = client.get(f"/sharing/export/requests/{export_id}?user_email=x@example.com")
     assert other.status_code == 404
+
+
+# --------------------------------------------------------------------------
+# Concurrency on PostgreSQL (threads, one session each)
+# --------------------------------------------------------------------------
+
+
+def race(*calls):
+    """Run the calls at the same moment; return (results, errors)."""
+    import threading
+
+    barrier = threading.Barrier(len(calls))
+    results, errors = [], []
+
+    def run(call):
+        barrier.wait()
+        try:
+            results.append(call())
+        except Exception as error:  # collected for the assertions
+            errors.append(error)
+
+    threads = [threading.Thread(target=run, args=(call,)) for call in calls]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(30)
+    return results, errors
+
+
+def test_release_and_deny_race(sessions, db_engine):
+    for _ in range(3):
+        export_id = stored(name=f"race-{uuid.uuid4().hex[:6]}.pt")
+        results, errors = race(
+            lambda: export_release.release(STAFF, export_id),
+            lambda: export_release.deny(SECOND_STAFF, export_id, "policy"),
+        )
+        assert len(results) == 1 and len(errors) == 1
+        assert isinstance(errors[0], NotPendingError)
+        with Session(db_engine) as session:
+            row = session.get(models.ExportRecord, uuid.UUID(export_id))
+            actions = (
+                session.query(models.ExportActionRecord)
+                .filter_by(export_id=row.id)
+                .all()
+            )
+        assert row.decision == results[0]["state"]
+        assert len(actions) == 1
+
+
+def test_expiry_race(sessions, db_engine):
+    export_id = stored(hold_seconds=-1)
+    results, errors = race(
+        lambda: export_release.expire_holds(export_id=export_id),
+        lambda: export_release.expire_holds(export_id=export_id),
+        lambda: export_release.release(STAFF, export_id),
+    )
+    with Session(db_engine) as session:
+        row = session.get(models.ExportRecord, uuid.UUID(export_id))
+        actions = [
+            a.action
+            for a in session.query(models.ExportActionRecord).filter_by(
+                export_id=row.id
+            )
+        ]
+    assert row.decision == "expired"
+    assert actions == ["expire_hold"]
+    assert sum(r for r in results if isinstance(r, int)) == 1
+    assert all(isinstance(e, NotPendingError) for e in errors)
+
+
+def test_parallel_first_requests_make_one_record(sessions, db_engine):
+    cfg = export_config.load()
+    assert cfg.holds_for_release
+
+    def request():
+        return export._reserve(
+            export._Record(
+                export_id=uuid.uuid4(),
+                user_email=USER,
+                bucket_name="shared-bucket",
+                object_name="models/parallel.pt",
+                object_generation=11,
+                size_bytes=10,
+            ),
+            cfg,
+        )
+
+    results, errors = race(request, request, request)
+    assert errors == []
+    assert sum(1 for r in results if r is None) == 1  # one inserted
+    with Session(db_engine) as session:
+        made = (
+            session.query(models.ExportRecord)
+            .filter_by(user_email=USER, object_name="models/parallel.pt")
+            .all()
+        )
+    assert len(made) == 1
+    assert {str(r.id) for r in results if r is not None} == {str(made[0].id)}
+
+
+def test_copy_delivered_twice_at_once(sessions, db_engine, mocker, app):
+    export_id = stored(decision=export.PENDING, name="twice.pt")
+    mocker.patch.object(core_app.config, "google_cloud_storage_client")
+    mocker.patch.object(
+        export,
+        "_copy_to_export_bucket",
+        return_value=SimpleNamespace(name="exports/twice", generation=42),
+    )
+    emitted = mocker.spy(export_release, "emit")
+    results, errors = race(
+        lambda: export_release.complete_copy(export_id),
+        lambda: export_release.complete_copy(export_id),
+    )
+    assert errors == []
+    assert sorted(results) in (
+        ["moved", "pending_release"],
+        ["pending_release", "pending_release"],
+    )
+    assert [c.args[0] for c in emitted.call_args_list] == ["requested"]
+    with Session(db_engine) as session:
+        row = session.get(models.ExportRecord, uuid.UUID(export_id))
+    assert row.decision == "pending_release" and row.export_object == "exports/twice"
