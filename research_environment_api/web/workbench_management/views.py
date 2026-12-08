@@ -1,5 +1,7 @@
 from flask import request
 
+from research_environment_api.modules.identities import same_identity
+
 from research_environment_api.modules.workbench_management import entities, services
 from research_environment_api.web.cache import cache
 from research_environment_api.web.decorators import validate_token
@@ -483,7 +485,8 @@ def _check_collaborator_change(
     if (
         removing
         and user_email
-        and [c.lower() for c in collaborators] == [user_email.lower()]
+        and len(collaborators) == 1
+        and same_identity(collaborators[0], user_email)
     ):
         return
     _require_owner_if_named(user_email, workspace_project_id)

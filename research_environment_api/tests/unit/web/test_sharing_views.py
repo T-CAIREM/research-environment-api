@@ -451,3 +451,136 @@ def test_staff_routes_need_a_token(client):
         client.get("/sharing/export/review?staff_email=s@example.org").status_code
         == 401
     )
+
+
+# --------------------------------------------------------------------------
+# Failures of the services the sharing routes depend on
+# --------------------------------------------------------------------------
+
+
+@pytest.fixture
+def shared_bucket(mock_config):
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from research_environment_api.modules.sharing_management import access
+    from research_environment_api.tests.helpers.fake_storage import (
+        SHARING_FOLDER,
+        FakeBucket,
+        standard_bindings,
+    )
+
+    access._clear_project_cache()
+    bucket = FakeBucket(bindings=standard_bindings())
+    storage = MagicMock()
+    storage.get_bucket.return_value = bucket
+    mock_config.google_cloud_storage_client = storage
+    mock_config.sharing_folder_id = SHARING_FOLDER
+    resource = MagicMock()
+    resource.get_project.return_value = SimpleNamespace(
+        project_id="sharing-project",
+        parent=f"folders/{SHARING_FOLDER}",
+        labels={"type": "data-sharing"},
+        state=SimpleNamespace(name="ACTIVE"),
+    )
+    mock_config.google_cloud_resource_client = resource
+    yield SimpleNamespace(bucket=bucket, storage=storage, resource=resource)
+    access._clear_project_cache()
+
+
+CONTENT = (
+    "/sharing/shared-bucket-us-central1-abcde?subdir=&user_email=owner@example.org"
+)
+
+
+def test_project_lookup_failure_is_503(api, shared_bucket):
+    from google.api_core import exceptions as google_exceptions
+
+    shared_bucket.resource.get_project.side_effect = (
+        google_exceptions.ServiceUnavailable("down")
+    )
+    response = api.get(CONTENT, headers=AUTH)
+    assert response.status_code == 503
+    assert response.get_json()["error"] == "ownership_check_unavailable"
+
+
+@pytest.mark.parametrize("missing", ["NotFound", "PermissionDenied"])
+def test_project_not_found_is_not_a_shared_bucket(api, shared_bucket, missing):
+    from google.api_core import exceptions as google_exceptions
+
+    shared_bucket.resource.get_project.side_effect = getattr(
+        google_exceptions, missing
+    )("x")
+    response = api.get(CONTENT, headers=AUTH)
+    assert response.status_code == 403
+    assert response.get_json()["error"] == "not_a_shared_bucket"
+
+
+def test_share_table_failure_is_503(api, shared_bucket, mocker):
+    from research_environment_api.modules.app import app as core_app
+
+    mocker.patch.object(
+        core_app, "database_session", side_effect=RuntimeError("database down")
+    )
+    response = api.get(CONTENT, headers=AUTH)
+    assert response.status_code == 503
+    assert response.get_json()["error"] == "ownership_check_unavailable"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        "ServiceUnavailable",
+        "InternalServerError",
+        "TooManyRequests",
+        "DeadlineExceeded",
+    ],
+)
+def test_storage_failure_is_503(api, shared_bucket, error):
+    from google.api_core import exceptions as google_exceptions
+
+    shared_bucket.storage.get_bucket.side_effect = getattr(google_exceptions, error)(
+        "x"
+    )
+    response = api.get(CONTENT, headers=AUTH)
+    assert response.status_code == 503
+    assert response.get_json()["error"] == "dependency_unavailable"
+
+
+def test_database_error_in_a_service_is_503(api, mocker, services_module):
+    from sqlalchemy.exc import OperationalError
+
+    mocker.patch.object(
+        services_module,
+        "get_shared_bucket_content",
+        side_effect=OperationalError("select", {}, Exception("gone")),
+    )
+    response = api.get(CONTENT, headers=AUTH)
+    assert response.status_code == 503
+    assert response.get_json()["error"] == "dependency_unavailable"
+
+
+@pytest.mark.parametrize(
+    "email", ["owner@example.org", "Owner@Example.ORG", " owner@example.org "]
+)
+def test_owner_in_any_case(shared_bucket, mocker, email):
+    from research_environment_api.modules.sharing_management import access
+
+    mocker.patch.object(access, "has_active_share", return_value=False)
+    role = access.user_role(
+        shared_bucket.bucket, shared_bucket.bucket.bindings, email.strip()
+    )
+    assert role == access.BucketRole.OWNER
+
+
+def test_same_username_in_another_domain_is_not_the_owner(shared_bucket, mocker):
+    from research_environment_api.modules.sharing_management import access
+
+    mocker.patch.object(access, "has_active_share", return_value=False)
+    shared_bucket.bucket.bindings.append(
+        {"role": "roles/storage.admin", "members": {"user:owner@other.example"}}
+    )
+    role = access.user_role(
+        shared_bucket.bucket, shared_bucket.bucket.bindings, "owner@other.example"
+    )
+    assert role is None

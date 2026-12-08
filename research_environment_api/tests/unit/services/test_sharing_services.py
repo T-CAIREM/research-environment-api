@@ -164,19 +164,57 @@ class TestPlatformSharedBucket:
         client = MagicMock()
         mock_config.google_cloud_resource_client = client
         mock_config.sharing_folder_id = SHARING_FOLDER
+        found = SimpleNamespace(
+            project_id=SHARING_PROJECT_ID,
+            parent=f"folders/{SHARING_FOLDER}",
+            labels={"type": "data-sharing"},
+            state=SimpleNamespace(name="ACTIVE"),
+        )
         client.get_project.side_effect = [
             google_exceptions.ServiceUnavailable("x"),
-            SimpleNamespace(
-                project_id=SHARING_PROJECT_ID,
-                parent=f"folders/{SHARING_FOLDER}",
-                labels={"type": "data-sharing"},
-                state=SimpleNamespace(name="ACTIVE"),
-            ),
+            google_exceptions.NotFound("x"),
+            google_exceptions.PermissionDenied("x"),
+            found,
+            found,
+            found,
         ]
+        # A failed lookup refuses as unavailable; it is not "not shared".
+        with pytest.raises(exceptions.OwnershipCheckUnavailableError):
+            access.is_platform_shared_bucket(bucket)
+        # Not found and no permission mean "not a shared bucket"; not cached.
+        assert not access.is_platform_shared_bucket(bucket)
         assert not access.is_platform_shared_bucket(bucket)
         assert access.is_platform_shared_bucket(bucket)
         assert access.is_platform_shared_bucket(bucket)
-        assert client.get_project.call_count == 2
+        assert client.get_project.call_count == 4
+        # Kept for a few minutes only.
+        moment = access.time.monotonic()
+        mocker.patch.object(
+            access.time,
+            "monotonic",
+            return_value=moment + access._PROJECT_CACHE_TTL_SECONDS + 1,
+        )
+        assert access.is_platform_shared_bucket(bucket)
+        assert client.get_project.call_count == 5
+        assert access._PROJECT_CACHE_TTL_SECONDS <= 300
+        access._clear_project_cache()
+
+    def test_projects_the_api_deletes_are_forgotten(self, mock_config, bucket):
+        access._clear_project_cache()
+        client = MagicMock()
+        mock_config.google_cloud_resource_client = client
+        mock_config.sharing_folder_id = SHARING_FOLDER
+        client.get_project.return_value = SimpleNamespace(
+            project_id=SHARING_PROJECT_ID,
+            parent=f"folders/{SHARING_FOLDER}",
+            labels={"type": "data-sharing"},
+            state=SimpleNamespace(name="ACTIVE"),
+        )
+        assert access.is_platform_shared_bucket(bucket)
+        access.forget_project(SHARING_PROJECT_ID)
+        assert access.is_platform_shared_bucket(bucket)
+        assert access.is_platform_shared_bucket(bucket)
+        assert client.get_project.call_count == 3
         access._clear_project_cache()
 
 
@@ -358,9 +396,7 @@ def _share(accessor, permissions, sharer=OWNER, project_id=SHARING_PROJECT_ID):
 
 class TestShare:
     def test_read_share_grants_viewer(self, env, bucket, mock_db_session):
-        mock_db_session.query.return_value.filter_by.return_value.first.return_value = (
-            None
-        )
+        _share_table(mock_db_session, None)
         services.share_bucket_to(_share(STRANGER, enums.BucketPermissions.READ))
         assert f"user:{STRANGER}" in bucket.members_of(VIEWER)
         assert f"user:{STRANGER}" not in bucket.members_of(OBJECT_ADMIN)
@@ -369,18 +405,14 @@ class TestShare:
     def test_read_write_share_grants_object_admin_not_admin(
         self, env, bucket, mock_db_session
     ):
-        mock_db_session.query.return_value.filter_by.return_value.first.return_value = (
-            None
-        )
+        _share_table(mock_db_session, None)
         services.share_bucket_to(_share(STRANGER, enums.BucketPermissions.READ_WRITE))
         assert f"user:{STRANGER}" in bucket.members_of(OBJECT_ADMIN)
         assert f"user:{STRANGER}" not in bucket.members_of(ADMIN)
 
     def test_mode_change_replaces_the_old_role(self, env, bucket, mock_db_session):
         existing = MagicMock(spec=models.SharingData)
-        mock_db_session.query.return_value.filter_by.return_value.first.return_value = (
-            existing
-        )
+        _share_table(mock_db_session, existing, RO_SHAREE.upper())
         services.share_bucket_to(_share(RO_SHAREE, enums.BucketPermissions.READ_WRITE))
         assert f"user:{RO_SHAREE}" in bucket.members_of(OBJECT_ADMIN)
         assert f"user:{RO_SHAREE}" not in bucket.members_of(VIEWER)
@@ -389,9 +421,7 @@ class TestShare:
     def test_downgrade_of_legacy_admin_sharee_removes_admin(
         self, env, bucket, mock_db_session
     ):
-        mock_db_session.query.return_value.filter_by.return_value.first.return_value = (
-            MagicMock()
-        )
+        _share_table(mock_db_session, MagicMock(), LEGACY_RW_SHAREE)
         services.share_bucket_to(_share(LEGACY_RW_SHAREE, enums.BucketPermissions.READ))
         assert f"user:{LEGACY_RW_SHAREE}" not in bucket.members_of(ADMIN)
         assert f"user:{LEGACY_RW_SHAREE}" in bucket.members_of(VIEWER)
@@ -442,9 +472,7 @@ class TestRevoke:
         self, env, bucket, mock_db_session, accessor, role
     ):
         row = MagicMock(spec=models.SharingData)
-        mock_db_session.query.return_value.filter_by.return_value.first.return_value = (
-            row
-        )
+        _share_table(mock_db_session, row, accessor)
         services.revoke_access_to_shared_bucket(_revoke(accessor))
         assert access.granted_roles(bucket.bindings, accessor) == set()
         assert row.state == enums.SharingState.REVOKED
@@ -453,9 +481,7 @@ class TestRevoke:
     def test_revoke_without_active_share_is_not_found(
         self, env, bucket, mock_db_session
     ):
-        mock_db_session.query.return_value.filter_by.return_value.first.return_value = (
-            None
-        )
+        _share_table(mock_db_session, None)
         with pytest.raises(exceptions.NotFoundError):
             services.revoke_access_to_shared_bucket(_revoke(RO_SHAREE))
         assert bucket.set_policies == []
@@ -594,18 +620,49 @@ class TestDetailAndMounts:
         ]
 
 
-def _share_rows(mock_db_session, *sharers):
-    rows = [SimpleNamespace(sharer_email=sharer) for sharer in sharers]
+def _share_table(mock_db_session, row, accessor=None):
+    """The share table holds ``row`` (or nothing for None) for the bucket,
+    with ``accessor`` as its sharee."""
+    rows = [] if row is None else [row]
+    if row is not None:
+        row.accessor_email = accessor
     mock_db_session.query.return_value.filter_by.return_value = rows
+    return rows
+
+
+def _share_rows(mock_db_session, *sharers, accessor=OWNER):
+    """Active share rows of the bucket: (sharer, sharee) pairs."""
+    rows = [(sharer, accessor) for sharer in sharers]
+    mock_db_session.query.return_value.filter_by.return_value.all.return_value = rows
     return mock_db_session.query.return_value.filter_by
 
 
 def test_active_share_lookup_reads_only_active_rows(mock_db_session):
     filter_by = _share_rows(mock_db_session)
     assert access.has_active_share("b", RW_SHAREE) is False
-    filter_by.assert_called_once_with(
-        bucket_name="b", accessor_email=RW_SHAREE, state=enums.SharingState.SHARED
-    )
+    filter_by.assert_called_once_with(bucket_name="b", state=enums.SharingState.SHARED)
+
+
+@pytest.mark.parametrize(
+    "sharee, asked, active",
+    [
+        (RW_SHAREE, RW_SHAREE, True),
+        (RW_SHAREE.upper(), RW_SHAREE, True),
+        (f" {RW_SHAREE} ", RW_SHAREE.title(), True),
+        (RW_SHAREE, "writer@other.example", False),
+        ("writer@other.example", RW_SHAREE, False),
+        ("writer@other.example", "Writer@Other.Example", True),
+    ],
+)
+def test_share_rows_match_by_identity(mock_db_session, sharee, asked, active):
+    _share_rows(mock_db_session, OWNER, accessor=sharee)
+    assert access.has_active_share("b", asked) is active
+
+
+def test_share_table_failure_is_unavailable(mocker, mock_config):
+    mocker.patch.object(access.app, "database_session", side_effect=RuntimeError)
+    with pytest.raises(exceptions.OwnershipCheckUnavailableError):
+        access.has_active_share("b", RW_SHAREE)
 
 
 def test_self_share_rows_are_ignored(mock_db_session):

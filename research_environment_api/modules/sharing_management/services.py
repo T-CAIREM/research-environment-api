@@ -1,4 +1,5 @@
 from research_environment_api.modules.app import app
+from research_environment_api.modules.identities import same_identity
 from research_environment_api.modules.logger import logger
 from research_environment_api.modules.sharing_management import (
     access,
@@ -154,19 +155,21 @@ def share_bucket_to(share_bucket: entities.ShareBucket):
     project_id = access.bucket_project_id(bucket)
     if project_id and project_id != share_bucket.project_id:
         raise NotFoundError("The bucket is not in the given shared workspace.")
-    if share_bucket.accessor_email.lower() == share_bucket.sharer_email.lower():
+    if same_identity(share_bucket.accessor_email, share_bucket.sharer_email):
         raise CannotShareWithOwnerError
 
     granted_role = GCP_ROLE_ACCESS_MAPPING[share_bucket.permissions]
     with app.database_session() as session:
         with session.begin():
-            sharing_metadata = (
-                session.query(models.SharingData)
-                .filter_by(
-                    bucket_name=share_bucket.bucket_name,
-                    accessor_email=share_bucket.accessor_email,
-                )
-                .first()
+            sharing_metadata = next(
+                (
+                    row
+                    for row in session.query(models.SharingData).filter_by(
+                        bucket_name=share_bucket.bucket_name
+                    )
+                    if same_identity(row.accessor_email, share_bucket.accessor_email)
+                ),
+                None,
             )
             if sharing_metadata:
                 sharing_metadata.state = enums.SharingState.SHARED
@@ -193,21 +196,25 @@ def revoke_access_to_shared_bucket(
         revoke_shared_bucket_access.sharer_email,
         [access.BucketRole.OWNER],
     )
-    if (
-        revoke_shared_bucket_access.accessor_email.lower()
-        == revoke_shared_bucket_access.sharer_email.lower()
+    if same_identity(
+        revoke_shared_bucket_access.accessor_email,
+        revoke_shared_bucket_access.sharer_email,
     ):
         raise CannotShareWithOwnerError
     with app.database_session() as session:
         with session.begin():
-            sharing_metadata = (
-                session.query(models.SharingData)
-                .filter_by(
-                    bucket_name=revoke_shared_bucket_access.bucket_name,
-                    accessor_email=revoke_shared_bucket_access.accessor_email,
-                    state=enums.SharingState.SHARED,
-                )
-                .first()
+            sharing_metadata = next(
+                (
+                    row
+                    for row in session.query(models.SharingData).filter_by(
+                        bucket_name=revoke_shared_bucket_access.bucket_name,
+                        state=enums.SharingState.SHARED,
+                    )
+                    if same_identity(
+                        row.accessor_email, revoke_shared_bucket_access.accessor_email
+                    )
+                ),
+                None,
             )
             if sharing_metadata is None:
                 raise NotFoundError("There is no active share for this user.")

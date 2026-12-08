@@ -30,6 +30,8 @@ def test_env_vars(*, database_url: str) -> Dict[str, str]:
         # Core business configuration
         "PROJECT_ID": "test-project-id",
         "ORGANIZATION_ID": "test-org-id",
+        # Test users are addresses in example.com, the organisation domain here.
+        "ORGANIZATION_DOMAIN": "example.com",
         "BILLING_ACCOUNT_CREATOR_GROUP_ID": "test-group-id",
         "VPC_SECURE_PERIMETER_NAME": "test-perimeter",
         "TERRAFORM_BRANCH_NAME": "main",

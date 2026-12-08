@@ -28,8 +28,13 @@ class BucketPermissions(StrEnum):
 
 
 class ExportDecision(StrEnum):
+    """Decisions of an export record (contract: pending, allowed, refused,
+    reissued)."""
+
+    PENDING = "pending"
     ALLOWED = "allowed"
     REFUSED = "refused"
+    REISSUED = "reissued"
     PENDING_RELEASE = "pending_release"
     RELEASED = "released"
     DENIED = "denied"

@@ -11,6 +11,7 @@ from google.iam.v1 import policy_pb2
 
 from research_environment_api.background import enums, schedulers, constants
 from research_environment_api.modules.app import app
+from research_environment_api.modules.identities import same_identity
 from research_environment_api.modules.workbench_management import (
     entities,
     models as workbench_models,
@@ -533,7 +534,7 @@ def _get_shared_workbenches_for_project(
                 wb = entities.Workbench.from_gce_instance(instance, [])
                 if (
                     wb.service_account_name == service_account_name
-                    and wb.workbench_owner_username != username
+                    and not same_identity(wb.workbench_owner_username, username)
                 ):
                     shared_workbenches.append((gcp_project_id, wb))
         except Exception as e:
