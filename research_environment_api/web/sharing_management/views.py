@@ -459,7 +459,9 @@ def get_export_link(export_id: str):
 @sharing_management_bp.get("/export/review")
 @validate_token
 def list_export_reviews():
-    """Export requests for reviewers, oldest first.
+    """Export requests for reviewers in one state, ordered by when each
+    entered it (oldest first). ``cursor`` is the previous page's
+    ``next_cursor``; a cursor that does not decode answers 404 ``not_found``.
     ---
     get:
       tags:
@@ -478,18 +480,25 @@ def list_export_reviews():
           name: limit
           schema:
             type: integer
+        - in: query
+          name: cursor
+          schema:
+            type: string
       responses:
         200:
           content:
             application/json:
               schema: ExportReviewList
+        404:
+          description: The cursor does not decode (not_found).
     """
+    staff_email = _staff_query()
     try:
         limit = int(request.args.get("limit") or 50)
     except ValueError:
         limit = 50
     result = export_release.staff_list(
-        request.args.get("staff_email"),
+        staff_email,
         request.args.get("state"),
         limit,
         request.args.get("cursor"),
@@ -517,7 +526,7 @@ def get_export_review(export_id: str):
             application/json:
               schema: ExportReviewView
     """
-    view = export_release.staff_get(request.args.get("staff_email"), export_id)
+    view = export_release.staff_get(_staff_query(), export_id)
     return schemas.ExportReviewView().dump(view), 200
 
 
@@ -596,8 +605,9 @@ def inspect_export(export_id: str):
     return schemas.ExportInspectResponse().dump(result), 200
 
 
-def _staff_body(schema) -> dict:
-    body = request.get_json() or {}
+def _staff_body(schema, body=None) -> dict:
+    if body is None:
+        body = request.get_json() or {}
     if not body.get("staff_email"):
         from research_environment_api.modules.sharing_management.exceptions import (
             StaffEmailRequiredError,
@@ -605,3 +615,10 @@ def _staff_body(schema) -> dict:
 
         raise StaffEmailRequiredError
     return schema.load(body)
+
+
+def _staff_query() -> str:
+    """The reviewer named in the query string, checked as the POST routes
+    check it (a full address)."""
+    body = {"staff_email": request.args.get("staff_email")}
+    return _staff_body(schemas.ExportStaffRequest(), body)["staff_email"]

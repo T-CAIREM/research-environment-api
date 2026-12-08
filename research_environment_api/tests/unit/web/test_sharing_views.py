@@ -446,6 +446,62 @@ def test_staff_refusals(api, mocker, release_module, error, status):
     assert response.get_json()["error"] == error.code
 
 
+@pytest.mark.parametrize(
+    "path", ["/sharing/export/review", "/sharing/export/review/id-9"]
+)
+def test_staff_get_routes_check_the_address(api, mocker, release_module, path):
+    listing = mocker.patch.object(release_module, "staff_list")
+    one = mocker.patch.object(release_module, "staff_get")
+    missing = api.get(path, headers=AUTH)
+    assert missing.status_code == 400
+    assert missing.get_json()["error"] == "staff_email_required"
+    # The schema error is a 400 in the app (wsgi.py); here it propagates.
+    with pytest.raises(marshmallow.ValidationError):
+        api.get(f"{path}?staff_email=reviewer", headers=AUTH)
+    assert not listing.called and not one.called
+
+
+def test_bad_cursor_answers_404(api, mocker, release_module):
+    mocker.patch.object(
+        release_module,
+        "staff_list",
+        side_effect=exceptions.NotFoundError("The cursor is not valid."),
+    )
+    response = api.get(
+        "/sharing/export/review?staff_email=s@example.org&cursor=x", headers=AUTH
+    )
+    assert response.status_code == 404
+    assert response.get_json()["error"] == "not_found"
+
+
+@pytest.mark.parametrize("field", ["note", "requester_note"])
+def test_notes_are_at_most_1000_characters(api, mocker, release_module, field):
+    deny = mocker.patch.object(release_module, "deny", return_value=REVIEW)
+    body = {"staff_email": "s@example.org", "deny_reason": "policy"}
+    with pytest.raises(marshmallow.ValidationError):
+        api.post(
+            "/sharing/export/review/id-9/deny",
+            json=dict(body, **{field: "x" * 1001}),
+            headers=AUTH,
+        )
+    assert not deny.called
+    response = api.post(
+        "/sharing/export/review/id-9/deny",
+        json=dict(body, **{field: "x" * 1000}),
+        headers=AUTH,
+    )
+    assert response.status_code == 200
+
+
+def test_expired_reason_is_shown(api, mocker, release_module):
+    view = dict(HELD, state="expired", expired_reason="link_window")
+    mocker.patch.object(release_module, "get_request", return_value=view)
+    response = api.get(
+        "/sharing/export/requests/id-9?user_email=u@example.org", headers=AUTH
+    )
+    assert response.get_json()["expired_reason"] == "link_window"
+
+
 def test_staff_routes_need_a_token(client):
     assert (
         client.get("/sharing/export/review?staff_email=s@example.org").status_code

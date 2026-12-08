@@ -136,7 +136,6 @@ class ExportConfig:
     r_table_rows: int = DEFAULT_R_TABLE_ROWS
     member_inflate_max_bytes: int = DEFAULT_MEMBER_INFLATE_MAX_BYTES
     release_mode: str = "hold_all"
-    release_hold_seconds: int = DEFAULT_RELEASE_HOLD_SECONDS
     max_pending_per_user: int = DEFAULT_MAX_PENDING_PER_USER
     staff: tuple = ()
     staff_link_seconds: int = DEFAULT_STAFF_LINK_SECONDS
@@ -145,7 +144,6 @@ class ExportConfig:
     held_link_seconds: int = DEFAULT_HELD_LINK_SECONDS
     held_copy_allowance_seconds: int = DEFAULT_HELD_COPY_ALLOWANCE_SECONDS
     unreleased_copy_days: int = DEFAULT_UNRELEASED_COPY_DAYS
-    released_link_window_seconds: int = DEFAULT_RELEASED_LINK_WINDOW_SECONDS
     request_budget_seconds: int = DEFAULT_REQUEST_BUDGET_SECONDS
     copy_queue: str = DEFAULT_COPY_QUEUE
 
@@ -218,7 +216,80 @@ def caller_check_enforced() -> bool:
     return mode == "enforce" and bool(callers)
 
 
+UNFINISHED_CHECK_MARGIN_SECONDS = 300
+
+
+def release_hold_seconds() -> int:
+    """How long a held request waits for review before it expires."""
+    return _int("MODEL_EXPORT_RELEASE_HOLD_SECONDS", DEFAULT_RELEASE_HOLD_SECONDS)
+
+
+def released_link_window_seconds() -> int:
+    """How long after release the requester can obtain links. It bounds when a
+    link is issued, not how long it works: a link issued at the end of the
+    window works for its own lifetime (MODEL_EXPORT_HELD_LINK_SECONDS)."""
+    return _int(
+        "MODEL_EXPORT_RELEASED_LINK_WINDOW_SECONDS",
+        DEFAULT_RELEASED_LINK_WINDOW_SECONDS,
+    )
+
+
+def held_copy_allowance_seconds() -> int:
+    """How long the audit copy of a held request may take."""
+    return _int(
+        "MODEL_EXPORT_HELD_COPY_ALLOWANCE_SECONDS", DEFAULT_HELD_COPY_ALLOWANCE_SECONDS
+    )
+
+
+def unfinished_check_seconds() -> int:
+    """How long after its request a record still without a check result is
+    taken as abandoned: the slot wait, the request budget and 5 minutes, and
+    in ``auto`` mode the in-request copy allowance as well."""
+    seconds = (
+        _int(
+            "MODEL_EXPORT_VALIDATION_SLOT_WAIT_SECONDS",
+            DEFAULT_VALIDATION_SLOT_WAIT_SECONDS,
+        )
+        + _int("MODEL_EXPORT_REQUEST_BUDGET_SECONDS", DEFAULT_REQUEST_BUDGET_SECONDS)
+        + UNFINISHED_CHECK_MARGIN_SECONDS
+    )
+    if release_mode() == ReleaseMode.AUTO.value:
+        seconds += _int(
+            "MODEL_EXPORT_COPY_ALLOWANCE_SECONDS", DEFAULT_COPY_ALLOWANCE_SECONDS
+        )
+    return seconds
+
+
+# Read where they are used, by the web tier and the Celery worker alike, each
+# through its one function; load() reads them too, so an invalid value turns
+# export off.
+READ_WHERE_USED = {
+    "MODEL_EXPORT_RELEASE_HOLD_SECONDS": release_hold_seconds,
+    "MODEL_EXPORT_RELEASED_LINK_WINDOW_SECONDS": released_link_window_seconds,
+}
+
+_warned = set()
+
+
+def _warn_once(message: str):
+    if message not in _warned:
+        _warned.add(message)
+        logger.warning(message)
+
+
 def load() -> ExportConfig:
+    cfg = _load()
+    for read in READ_WHERE_USED.values():
+        read()
+    if cfg.enabled and cfg.holds_for_release and not cfg.staff:
+        _warn_once(
+            "Model export holds every export for release and MODEL_EXPORT_STAFF "
+            "is empty: nobody can release them."
+        )
+    return cfg
+
+
+def _load() -> ExportConfig:
     raw_extensions = environ.get("MODEL_EXPORT_ALLOWED_EXTENSIONS")
     if raw_extensions is None or not raw_extensions.strip():
         raw_extensions = DEFAULT_ALLOWED_EXTENSIONS
@@ -304,9 +375,6 @@ def load() -> ExportConfig:
             "MODEL_EXPORT_MEMBER_INFLATE_MAX_BYTES", DEFAULT_MEMBER_INFLATE_MAX_BYTES
         ),
         release_mode=release_mode(),
-        release_hold_seconds=_int(
-            "MODEL_EXPORT_RELEASE_HOLD_SECONDS", DEFAULT_RELEASE_HOLD_SECONDS
-        ),
         max_pending_per_user=_int(
             "MODEL_EXPORT_MAX_PENDING_PER_USER", DEFAULT_MAX_PENDING_PER_USER
         ),
@@ -327,16 +395,9 @@ def load() -> ExportConfig:
         held_link_seconds=_int(
             "MODEL_EXPORT_HELD_LINK_SECONDS", DEFAULT_HELD_LINK_SECONDS
         ),
-        held_copy_allowance_seconds=_int(
-            "MODEL_EXPORT_HELD_COPY_ALLOWANCE_SECONDS",
-            DEFAULT_HELD_COPY_ALLOWANCE_SECONDS,
-        ),
+        held_copy_allowance_seconds=held_copy_allowance_seconds(),
         unreleased_copy_days=_int(
             "MODEL_EXPORT_UNRELEASED_COPY_DAYS", DEFAULT_UNRELEASED_COPY_DAYS
-        ),
-        released_link_window_seconds=_int(
-            "MODEL_EXPORT_RELEASED_LINK_WINDOW_SECONDS",
-            DEFAULT_RELEASED_LINK_WINDOW_SECONDS,
         ),
     )
 

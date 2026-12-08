@@ -66,7 +66,8 @@ def test_the_list_covers_every_whole_number_setting():
     int_fields = [
         f.name for f in dataclasses.fields(export_config.ExportConfig) if f.type is int
     ]
-    assert len(int_fields) == len(NUMERIC)
+    assert len(int_fields) + len(export_config.READ_WHERE_USED) == len(NUMERIC)
+    assert set(export_config.READ_WHERE_USED) <= set(NUMERIC)
     assert set(export_config.ZERO_ALLOWED) == set(ZERO_ALLOWED)
 
 
@@ -101,7 +102,11 @@ def test_zero(monkeypatch, name):
 def test_positive_and_blank(monkeypatch, name):
     defaults = export_config.load()
     monkeypatch.setenv(name, " 7 ")
-    assert export_config.load() != defaults
+    if name in export_config.READ_WHERE_USED:
+        export_config.load()
+        assert export_config.READ_WHERE_USED[name]() == 7
+    else:
+        assert export_config.load() != defaults
     monkeypatch.setenv(name, "  ")
     assert export_config.load() == defaults
 

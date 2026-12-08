@@ -138,9 +138,14 @@ class ExportRequestView(Schema):
     requested_at = fields.Str(allow_none=True)
     hold_expires_at = fields.Str(allow_none=True)
     reviewed_at = fields.Str(allow_none=True)
+    # Links can be obtained until then; a link issued before it works for
+    # its own lifetime, which can end after it.
     link_window_ends_at = fields.Str(allow_none=True)
     deny_reason = fields.Str(allow_none=True)
     deny_note = fields.Str(allow_none=True)
+    # For state expired: unreviewed (nobody reviewed it in time) or
+    # link_window (released, and the time to obtain links has ended).
+    expired_reason = fields.Str(allow_none=True)
     error = fields.Str(allow_none=True)
 
 
@@ -172,6 +177,8 @@ class ExportReviewView(ExportRequestView):
     history = fields.Dict()
     reviewed_by = fields.Str(allow_none=True)
     review_note = fields.Str(allow_none=True)
+    # When the request entered its state; the review queue is ordered by it.
+    state_changed_at = fields.Str(allow_none=True)
     actions = fields.List(fields.Nested(ExportAction))
 
 
@@ -181,22 +188,32 @@ class ExportReviewList(Schema):
     next_cursor = fields.Str(allow_none=True)
 
 
-class ExportReviewRequest(Schema):
+NOTE_MAX_LENGTH = 1000
+
+
+class ExportStaffRequest(Schema):
     staff_email = fields.Str(required=True, validate=validate.Email())
+
+
+class ExportReviewRequest(ExportStaffRequest):
     note = fields.Str(
-        load_default=None, allow_none=True, validate=validate.Length(max=2000)
+        load_default=None,
+        allow_none=True,
+        validate=validate.Length(max=NOTE_MAX_LENGTH),
     )
 
 
 class ExportDenyRequest(ExportReviewRequest):
     deny_reason = fields.Str(required=True)
     requester_note = fields.Str(
-        load_default=None, allow_none=True, validate=validate.Length(max=2000)
+        load_default=None,
+        allow_none=True,
+        validate=validate.Length(max=NOTE_MAX_LENGTH),
     )
 
 
-class ExportInspectRequest(Schema):
-    staff_email = fields.Str(required=True, validate=validate.Email())
+class ExportInspectRequest(ExportStaffRequest):
+    pass
 
 
 class ExportInspectResponse(Schema):
