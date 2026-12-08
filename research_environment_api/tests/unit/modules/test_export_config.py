@@ -29,6 +29,16 @@ NUMERIC = (
     "MODEL_EXPORT_ROW_LINES",
     "MODEL_EXPORT_R_TABLE_ROWS",
     "MODEL_EXPORT_MEMBER_INFLATE_MAX_BYTES",
+    "MODEL_EXPORT_RELEASE_HOLD_SECONDS",
+    "MODEL_EXPORT_MAX_PENDING_PER_USER",
+    "MODEL_EXPORT_STAFF_LINK_SECONDS",
+    "MODEL_EXPORT_MAX_BYTES_HELD",
+    "MODEL_EXPORT_USER_LIMIT_BYTES_HELD",
+    "MODEL_EXPORT_HELD_LINK_SECONDS",
+    "MODEL_EXPORT_HELD_COPY_ALLOWANCE_SECONDS",
+    "MODEL_EXPORT_UNRELEASED_COPY_DAYS",
+    "MODEL_EXPORT_RELEASED_LINK_WINDOW_SECONDS",
+    "MODEL_EXPORT_REQUEST_BUDGET_SECONDS",
 )
 ZERO_ALLOWED = (
     "MODEL_EXPORT_USER_LIMIT_BYTES",
@@ -38,6 +48,9 @@ ZERO_ALLOWED = (
     "MODEL_EXPORT_BUCKET_LIMIT_BYTES",
     "MODEL_EXPORT_VALIDATION_SLOTS",
     "MODEL_EXPORT_VALIDATION_SLOT_WAIT_SECONDS",
+    "MODEL_EXPORT_MAX_PENDING_PER_USER",
+    "MODEL_EXPORT_USER_LIMIT_BYTES_HELD",
+    "MODEL_EXPORT_UNRELEASED_COPY_DAYS",
 )
 
 
@@ -53,7 +66,8 @@ def test_the_list_covers_every_whole_number_setting():
     int_fields = [
         f.name for f in dataclasses.fields(export_config.ExportConfig) if f.type is int
     ]
-    assert len(int_fields) == len(NUMERIC)
+    assert len(int_fields) + len(export_config.READ_WHERE_USED) == len(NUMERIC)
+    assert set(export_config.READ_WHERE_USED) <= set(NUMERIC)
     assert set(export_config.ZERO_ALLOWED) == set(ZERO_ALLOWED)
 
 
@@ -88,7 +102,11 @@ def test_zero(monkeypatch, name):
 def test_positive_and_blank(monkeypatch, name):
     defaults = export_config.load()
     monkeypatch.setenv(name, " 7 ")
-    assert export_config.load() != defaults
+    if name in export_config.READ_WHERE_USED:
+        export_config.load()
+        assert export_config.READ_WHERE_USED[name]() == 7
+    else:
+        assert export_config.load() != defaults
     monkeypatch.setenv(name, "  ")
     assert export_config.load() == defaults
 
@@ -154,3 +172,54 @@ class TestExtraEntries:
         with pytest.raises(export_config.ConfigurationError) as error:
             export_config.load()
         assert self.TYPES in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "value, mode",
+    [
+        (None, "hold_all"),
+        ("", "hold_all"),
+        ("hold_all", "hold_all"),
+        ("AUTO", "auto"),
+        ("auto ", "auto"),
+    ],
+)
+def test_release_mode(monkeypatch, value, mode):
+    if value is None:
+        monkeypatch.delenv("MODEL_EXPORT_RELEASE_MODE", raising=False)
+    else:
+        monkeypatch.setenv("MODEL_EXPORT_RELEASE_MODE", value)
+    cfg = export_config.load()
+    assert cfg.release_mode == mode
+    assert cfg.holds_for_release == (mode == "hold_all")
+
+
+@pytest.mark.parametrize("value", ["hold-all", "off", "manual"])
+def test_invalid_release_mode_turns_export_off(monkeypatch, value):
+    monkeypatch.setenv("MODEL_EXPORT_RELEASE_MODE", value)
+    with pytest.raises(export_config.ConfigurationError):
+        export_config.load()
+
+
+def test_staff_list(monkeypatch):
+    monkeypatch.setenv("MODEL_EXPORT_STAFF", " Reviewer@Example.org, ,b@example.org")
+    assert export_config.load().staff == ("b@example.org", "reviewer@example.org")
+
+
+@pytest.mark.parametrize(
+    "value", ["reviewer", "a@b", "a b@example.org", "@example.org"]
+)
+def test_malformed_staff_entry_turns_export_off(monkeypatch, value):
+    monkeypatch.setenv("MODEL_EXPORT_STAFF", f"ok@example.org,{value}")
+    with pytest.raises(export_config.ConfigurationError):
+        export_config.load()
+
+
+def test_validation_fits_the_request_budget(monkeypatch):
+    monkeypatch.setenv("MODEL_EXPORT_VALIDATOR_TIMEOUT_SECONDS", "60")
+    monkeypatch.setenv("MODEL_EXPORT_VALIDATION_SLOT_WAIT_SECONDS", "5")
+    cfg = export_config.load()
+    assert cfg.request_budget_seconds == 45
+    assert cfg.validation_timeout_seconds == 35
+    monkeypatch.setenv("MODEL_EXPORT_VALIDATOR_TIMEOUT_SECONDS", "20")
+    assert export_config.load().validation_timeout_seconds == 20

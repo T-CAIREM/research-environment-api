@@ -57,6 +57,7 @@ def cfg(monkeypatch):
         validation_slot_wait_seconds=5,
         validator_timeout_seconds=60,
         copy_allowance_seconds=600,
+        release_mode="auto",
     )
 
 
@@ -202,3 +203,67 @@ def test_reissue_lookup(engine, cfg):
     previous, in_progress = export._previous_export(record(), cfg)
     assert previous.export_object == "exports/x/m.pt" and not in_progress
     assert export._previous_export(record(generation=8), cfg) == (None, False)
+
+
+class TestOneUserTwoSpellings:
+    """Per-user lookups match the identity key stored on each record, so two
+    spellings of one address share every limit."""
+
+    SPELLED = "User@Example.ORG"
+
+    def test_identity_key_is_stored(self, engine, cfg):
+        store(user_email=self.SPELLED)
+        with Session(engine) as session:
+            assert session.query(models.ExportRecord).one().user_key == "user"
+
+    def test_refusal_budget(self, engine, cfg):
+        store(decision="refused", reason="format_not_allowed")
+        store(decision="refused", reason="format_not_allowed", user_email=self.SPELLED)
+        with pytest.raises(QuotaExceededError):
+            export._check_refusal_budget(record(user_email=" user@example.org"), cfg)
+
+    def test_failure_budget(self, engine, cfg):
+        store(decision="refused", reason=export.VALIDATOR_FAILURE)
+        store(
+            decision="refused",
+            reason=export.VALIDATOR_FAILURE,
+            user_email=self.SPELLED,
+        )
+        with pytest.raises(ValidationFailuresExceededError):
+            export._check_failure_budget(record(), cfg)
+
+    def test_volume(self, engine, cfg):
+        store(decision="allowed", size=60, user_email=self.SPELLED)
+        with pytest.raises(QuotaExceededError):
+            export._reserve(record(size=60), cfg)
+
+    def test_count(self, engine, cfg):
+        cfg = replace(cfg, user_limit_bytes=0, user_limit_count=1)
+        store(decision="allowed", user_email=self.SPELLED)
+        with pytest.raises(QuotaExceededError):
+            export._reserve(record(), cfg)
+
+    def test_previous_export(self, engine, cfg):
+        store(
+            decision="allowed",
+            user_email=self.SPELLED,
+            export_bucket="exports",
+            export_object="exports/x/m.pt",
+            export_generation=3,
+        )
+        previous, _ = export._previous_export(record(), cfg)
+        assert previous is not None and previous.export_object == "exports/x/m.pt"
+
+    def test_rows_stored_without_a_key_match_by_address(self, engine, cfg):
+        store(decision="refused", reason="format_not_allowed", user_email=self.SPELLED)
+        store(decision="refused", reason="format_not_allowed")
+        with Session(engine) as session, session.begin():
+            for row in session.query(models.ExportRecord):
+                row.user_key = None
+        with pytest.raises(QuotaExceededError):
+            export._check_refusal_budget(record(), cfg)
+
+    def test_other_users_do_not_count(self, engine, cfg):
+        store(decision="allowed", size=60, user_email="user@elsewhere.org")
+        store(decision="allowed", size=60, user_email="someone@example.org")
+        export._reserve(record(size=60), cfg)

@@ -149,3 +149,84 @@ class DependencyUnavailableError(SharingError):
     code = "dependency_unavailable"
     status = 503
     default_message = "A service this request needs is unavailable; try again later."
+
+
+# Release hold (requests held for staff review)
+
+
+class TooManyPendingError(SharingError):
+    code = "too_many_pending"
+    status = 429
+    default_message = (
+        "You already have the most export requests waiting for review; "
+        "wait for a decision on one of them."
+    )
+
+
+class ExportDeniedError(SharingError):
+    """A request for a file version a reviewer already denied; ``export_id``
+    is the denied request's."""
+
+    code = "export_denied"
+    status = 409
+    about_an_earlier_request = True
+    default_message = (
+        "This version of the file was refused by a reviewer; change the file "
+        "and request again."
+    )
+
+
+class ExportNotReleasedError(SharingError):
+    code = "export_not_released"
+    status = 409
+    default_message = "This export has not been released."
+
+
+class ObjectChangedError(SharingError):
+    code = "object_changed"
+    status = 409
+    default_message = (
+        "The file has changed since it was checked; request the export again."
+    )
+
+
+class NotPendingError(SharingError):
+    code = "not_pending"
+    status = 409
+    default_message = "This export request is not waiting for review."
+
+
+class NotInspectableError(SharingError):
+    code = "not_inspectable"
+    status = 409
+    default_message = "Only requests waiting for review or released can be inspected."
+
+
+class CopyDeletedError(SharingError):
+    code = "copy_deleted"
+    status = 410
+    default_message = "The checked copy of this file no longer exists."
+
+
+class SelfReleaseError(SharingError):
+    code = "self_release"
+    status = 403
+    default_message = "A reviewer cannot release their own export request."
+
+
+class NotStaffError(SharingError):
+    code = "not_staff"
+    status = 403
+    default_message = "Only export reviewers can do this."
+
+
+class StaffEmailRequiredError(SharingError):
+    code = "staff_email_required"
+    status = 400
+    default_message = "The request must name the reviewer (staff_email)."
+
+
+class InvalidDenyReasonError(SharingError):
+    code = "invalid_deny_reason"
+    status = 400
+    default_message = "The reason must be one of the listed reasons."

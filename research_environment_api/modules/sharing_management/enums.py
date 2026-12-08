@@ -35,3 +35,35 @@ class ExportDecision(StrEnum):
     ALLOWED = "allowed"
     REFUSED = "refused"
     REISSUED = "reissued"
+    PENDING_RELEASE = "pending_release"
+    RELEASED = "released"
+    DENIED = "denied"
+    EXPIRED = "expired"
+
+
+class ReleaseMode(StrEnum):
+    HOLD_ALL = "hold_all"
+    AUTO = "auto"
+
+
+class DenyReason(StrEnum):
+    CONTAINS_DATA = "contains_data"
+    NOT_A_MODEL = "not_a_model"
+    EXCESSIVE_TEXT = "excessive_text"
+    POLICY = "policy"
+    OTHER = "other"
+
+
+class ExportAction(StrEnum):
+    RELEASE = "release"
+    DENY = "deny"
+    INSPECT = "inspect"
+    LINK = "link"
+    EXPIRE_HOLD = "expire_hold"
+    EXPIRE_LINK_WINDOW = "expire_link_window"
+    REQUEUE_COPY = "requeue_copy"
+    COPY_FAILED = "copy_failed"
+    DELETE_COPY = "delete_copy"
+    DELETE_COPY_REFUSED = "delete_copy_refused"
+    COPY_UNATTACHED = "copy_unattached"
+    CHECK_NOT_FINISHED = "check_not_finished"

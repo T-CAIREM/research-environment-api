@@ -128,6 +128,9 @@ def env(mocker, mock_config, bucket, copies, monkeypatch):
     monkeypatch.setenv("API_CALLER_ALLOWLIST_MODE", "enforce")
     monkeypatch.setenv("API_ALLOWED_CALLERS", "portal@example.org")
     monkeypatch.setenv("MODEL_EXPORT_VALIDATOR_ISOLATION", "inline")
+    # These tests cover the checks and the link issued at once; the hold for
+    # staff release is covered in test_export_release.py.
+    monkeypatch.setenv("MODEL_EXPORT_RELEASE_MODE", "auto")
     for name in (
         "MODEL_EXPORT_ALLOWED_EXTENSIONS",
         "MODEL_EXPORT_MAX_BYTES",
@@ -429,6 +432,7 @@ class TestRecordsAndSettings:
         monkeypatch.setenv("API_CALLER_ALLOWLIST_MODE", "enforce")
         monkeypatch.setenv("API_ALLOWED_CALLERS", "portal@example.org")
         monkeypatch.setenv("MODEL_EXPORT_ALLOWED_EXTENSIONS", ".onnx,PT,.unknown")
+        monkeypatch.setenv("MODEL_EXPORT_RELEASE_MODE", "auto")
         monkeypatch.setenv("MODEL_EXPORT_MAX_BYTES", "1000")
         monkeypatch.setenv("MODEL_EXPORT_LINK_EXPIRY_SECONDS", "60")
         assert export.export_settings() == {
@@ -436,7 +440,21 @@ class TestRecordsAndSettings:
             "allowed_extensions": [".onnx", ".pt"],
             "max_bytes": 1000,
             "link_expiry_seconds": 60,
+            "release_mode": "auto",
         }
+
+    def test_held_settings(self, monkeypatch):
+        monkeypatch.setenv("MODEL_EXPORT_BUCKET", "x")
+        monkeypatch.setenv("API_CALLER_ALLOWLIST_MODE", "enforce")
+        monkeypatch.setenv("API_ALLOWED_CALLERS", "portal@example.org")
+        monkeypatch.setenv("MODEL_EXPORT_RELEASE_MODE", "hold_all")
+        monkeypatch.setenv("MODEL_EXPORT_MAX_BYTES", "1000")
+        monkeypatch.delenv("MODEL_EXPORT_MAX_BYTES_HELD", raising=False)
+        monkeypatch.delenv("MODEL_EXPORT_HELD_LINK_SECONDS", raising=False)
+        settings = export.export_settings()
+        assert settings["max_bytes"] == 100 * 1024**3
+        assert settings["link_expiry_seconds"] == 4 * 3600
+        assert settings["release_mode"] == "hold_all"
 
     def test_default_settings(self, monkeypatch):
         for name in list(__import__("os").environ):
@@ -444,7 +462,8 @@ class TestRecordsAndSettings:
                 monkeypatch.delenv(name)
         settings = export.export_settings()
         assert settings["enabled"] is False
-        assert settings["max_bytes"] == 5 * 1024**3
+        assert settings["release_mode"] == "hold_all"
+        assert settings["max_bytes"] == 100 * 1024**3
         assert len(settings["allowed_extensions"]) == 11
 
     def test_disposition_is_safe_for_odd_names(self):
@@ -780,10 +799,12 @@ class TestRunnerFailures:
             [
                 ("read", 0, 9),
                 ("readmany", [(10, 19), (20, 29)]),
-                ("result", "f", "passed"),
+                ("result", "f", "passed", {"text_bytes": 1}),
             ]
         )
-        assert call().format == "f"
+        result = call()
+        assert result.format == "f"
+        assert result.summary == {"text_bytes": 1}
         assert reads == [(0, 9), (10, 19), (20, 29)]
         assert connection.sent == [("data", b"x" * 10), ("data", [b"x" * 10] * 2)]
 
@@ -807,7 +828,11 @@ class TestParentReadCaps:
 
     def test_exactly_the_budget_is_served(self, child):
         call, *_ = child(
-            [("read", 0, 9), ("readmany", [(10, 14), (15, 19)]), ("result", "f", "p")],
+            [
+                ("read", 0, 9),
+                ("readmany", [(10, 14), (15, 19)]),
+                ("result", "f", "p", None),
+            ],
             read_budget_bytes=20,
         )
         assert call().format == "f"
@@ -823,7 +848,11 @@ class TestParentReadCaps:
 
     def test_range_outside_the_object_is_not_read(self, child):
         call, connection, _process, reads = child(
-            [("read", 90, 100), ("readmany", [(0, 1), (-1, 2)]), ("result", "f", "p")]
+            [
+                ("read", 90, 100),
+                ("readmany", [(0, 1), (-1, 2)]),
+                ("result", "f", "p", None),
+            ]
         )
         call()
         assert reads == []

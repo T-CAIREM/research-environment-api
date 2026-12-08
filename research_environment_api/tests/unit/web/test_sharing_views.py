@@ -246,6 +246,270 @@ def test_delete_passes_optional_user_email(api, mocker, services_module):
 
 
 # --------------------------------------------------------------------------
+# Export requests held for staff release
+# --------------------------------------------------------------------------
+
+
+@pytest.fixture
+def release_module():
+    from research_environment_api.modules.sharing_management import export_release
+
+    return export_release
+
+
+HELD = {
+    "state": "pending_release",
+    "code": "export_held",
+    "export_id": "id-9",
+    "filename": "m.pt",
+    "size": 10,
+    "format": "pytorch",
+    "hold_expires_at": "2026-12-22T00:00:00Z",
+}
+
+
+def test_held_export_answers_202_without_a_link(api, mocker, export_module):
+    mocker.patch.object(export_module, "export_object", return_value=HELD)
+    response = api.post("/sharing/bucket/export", json=BODY, headers=AUTH)
+    assert response.status_code == 202
+    body = response.get_json()
+    assert body["state"] == "pending_release" and body["code"] == "export_held"
+    assert "signed_url" not in body
+
+
+def test_released_repeat_answers_200(api, mocker, export_module):
+    released = dict(HELD, state="released", code="export_released")
+    mocker.patch.object(export_module, "export_object", return_value=released)
+    response = api.post("/sharing/bucket/export", json=BODY, headers=AUTH)
+    assert response.status_code == 200
+    assert response.get_json()["state"] == "released"
+
+
+def test_requester_routes(api, mocker, release_module):
+    view = dict(HELD, bucket_name="b", object_name="m.pt", requested_at="t")
+    listing = mocker.patch.object(release_module, "list_requests", return_value=[view])
+    response = api.get(
+        "/sharing/export/requests?user_email=u@example.org", headers=AUTH
+    )
+    assert response.status_code == 200
+    assert response.get_json()["exports"][0]["export_id"] == "id-9"
+    listing.assert_called_once_with("u@example.org")
+
+    one = mocker.patch.object(release_module, "get_request", return_value=view)
+    response = api.get(
+        "/sharing/export/requests/id-9?user_email=u@example.org", headers=AUTH
+    )
+    assert response.status_code == 200
+    one.assert_called_once_with("id-9", "u@example.org")
+
+    assert api.get("/sharing/export/requests/id-9", headers=AUTH).status_code == 400
+
+    link = mocker.patch.object(
+        release_module,
+        "issue_link",
+        return_value={
+            "state": "released",
+            "export_id": "id-9",
+            "signed_url": "https://x",
+            "expires_at": "t",
+            "expires_in": 900,
+            "filename": "m.pt",
+            "size": 10,
+            "format": "pytorch",
+            "crc32c": None,
+            "md5_hash": None,
+        },
+    )
+    response = api.post(
+        "/sharing/export/requests/id-9/link",
+        json={"user_email": "u@example.org"},
+        headers=AUTH,
+    )
+    assert response.status_code == 200
+    assert response.get_json()["signed_url"] == "https://x"
+    link.assert_called_once_with("id-9", "u@example.org")
+
+
+@pytest.mark.parametrize(
+    "error, status",
+    [
+        (exceptions.ExportNotReleasedError(state="pending_release"), 409),
+        (exceptions.ObjectChangedError(), 409),
+        (exceptions.InsufficientPermissionsError(), 403),
+    ],
+)
+def test_link_refusals(api, mocker, release_module, error, status):
+    mocker.patch.object(release_module, "issue_link", side_effect=error)
+    response = api.post(
+        "/sharing/export/requests/id-9/link",
+        json={"user_email": "u@example.org"},
+        headers=AUTH,
+    )
+    assert response.status_code == status
+    assert response.get_json()["error"] == error.code
+
+
+REVIEW = dict(
+    HELD,
+    bucket_name="b",
+    object_name="m.pt",
+    requested_at="t",
+    user_email="u@example.org",
+    history={"pending_release": 1},
+    actions=[],
+    check_summary={"text_bytes": 1},
+)
+
+
+def test_staff_routes(api, mocker, release_module):
+    listing = mocker.patch.object(
+        release_module,
+        "staff_list",
+        return_value={"exports": [REVIEW], "total": 7, "next_cursor": "c2"},
+    )
+    response = api.get(
+        "/sharing/export/review?staff_email=s@example.org&state=released&limit=5",
+        headers=AUTH,
+    )
+    assert response.status_code == 200
+    body = response.get_json()
+    assert body["exports"][0]["user_email"] == "u@example.org"
+    assert body["total"] == 7 and body["next_cursor"] == "c2"
+    listing.assert_called_once_with("s@example.org", "released", 5, None)
+
+    mocker.patch.object(release_module, "staff_get", return_value=REVIEW)
+    response = api.get(
+        "/sharing/export/review/id-9?staff_email=s@example.org", headers=AUTH
+    )
+    assert response.status_code == 200
+
+    release = mocker.patch.object(
+        release_module, "release", return_value=dict(REVIEW, state="released")
+    )
+    response = api.post(
+        "/sharing/export/review/id-9/release",
+        json={"staff_email": "s@example.org", "note": "ok"},
+        headers=AUTH,
+    )
+    assert response.status_code == 200
+    release.assert_called_once_with("s@example.org", "id-9", "ok")
+
+    deny = mocker.patch.object(
+        release_module, "deny", return_value=dict(REVIEW, state="denied")
+    )
+    response = api.post(
+        "/sharing/export/review/id-9/deny",
+        json={"staff_email": "s@example.org", "deny_reason": "policy"},
+        headers=AUTH,
+    )
+    assert response.status_code == 200
+    deny.assert_called_once_with("s@example.org", "id-9", "policy", None, None)
+
+    mocker.patch.object(
+        release_module,
+        "inspect",
+        return_value={"signed_url": "https://y", "expires_at": "t", "expires_in": 300},
+    )
+    response = api.post(
+        "/sharing/export/review/id-9/inspect",
+        json={"staff_email": "s@example.org"},
+        headers=AUTH,
+    )
+    assert response.status_code == 200 and response.get_json()["expires_in"] == 300
+
+
+@pytest.mark.parametrize(
+    "path", ["/release", "/deny", "/inspect"], ids=["release", "deny", "inspect"]
+)
+def test_staff_email_is_required(api, path):
+    response = api.post(f"/sharing/export/review/id-9{path}", json={}, headers=AUTH)
+    assert response.status_code == 400
+    assert response.get_json()["error"] == "staff_email_required"
+
+
+@pytest.mark.parametrize(
+    "error, status",
+    [
+        (exceptions.NotStaffError(), 403),
+        (exceptions.SelfReleaseError(), 403),
+        (exceptions.NotPendingError(state="released"), 409),
+    ],
+)
+def test_staff_refusals(api, mocker, release_module, error, status):
+    mocker.patch.object(release_module, "release", side_effect=error)
+    response = api.post(
+        "/sharing/export/review/id-9/release",
+        json={"staff_email": "s@example.org"},
+        headers=AUTH,
+    )
+    assert response.status_code == status
+    assert response.get_json()["error"] == error.code
+
+
+@pytest.mark.parametrize(
+    "path", ["/sharing/export/review", "/sharing/export/review/id-9"]
+)
+def test_staff_get_routes_check_the_address(api, mocker, release_module, path):
+    listing = mocker.patch.object(release_module, "staff_list")
+    one = mocker.patch.object(release_module, "staff_get")
+    missing = api.get(path, headers=AUTH)
+    assert missing.status_code == 400
+    assert missing.get_json()["error"] == "staff_email_required"
+    # The schema error is a 400 in the app (wsgi.py); here it propagates.
+    with pytest.raises(marshmallow.ValidationError):
+        api.get(f"{path}?staff_email=reviewer", headers=AUTH)
+    assert not listing.called and not one.called
+
+
+def test_bad_cursor_answers_404(api, mocker, release_module):
+    mocker.patch.object(
+        release_module,
+        "staff_list",
+        side_effect=exceptions.NotFoundError("The cursor is not valid."),
+    )
+    response = api.get(
+        "/sharing/export/review?staff_email=s@example.org&cursor=x", headers=AUTH
+    )
+    assert response.status_code == 404
+    assert response.get_json()["error"] == "not_found"
+
+
+@pytest.mark.parametrize("field", ["note", "requester_note"])
+def test_notes_are_at_most_1000_characters(api, mocker, release_module, field):
+    deny = mocker.patch.object(release_module, "deny", return_value=REVIEW)
+    body = {"staff_email": "s@example.org", "deny_reason": "policy"}
+    with pytest.raises(marshmallow.ValidationError):
+        api.post(
+            "/sharing/export/review/id-9/deny",
+            json=dict(body, **{field: "x" * 1001}),
+            headers=AUTH,
+        )
+    assert not deny.called
+    response = api.post(
+        "/sharing/export/review/id-9/deny",
+        json=dict(body, **{field: "x" * 1000}),
+        headers=AUTH,
+    )
+    assert response.status_code == 200
+
+
+def test_expired_reason_is_shown(api, mocker, release_module):
+    view = dict(HELD, state="expired", expired_reason="link_window")
+    mocker.patch.object(release_module, "get_request", return_value=view)
+    response = api.get(
+        "/sharing/export/requests/id-9?user_email=u@example.org", headers=AUTH
+    )
+    assert response.get_json()["expired_reason"] == "link_window"
+
+
+def test_staff_routes_need_a_token(client):
+    assert (
+        client.get("/sharing/export/review?staff_email=s@example.org").status_code
+        == 401
+    )
+
+
+# --------------------------------------------------------------------------
 # Failures of the services the sharing routes depend on
 # --------------------------------------------------------------------------
 

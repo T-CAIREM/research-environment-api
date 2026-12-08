@@ -36,6 +36,7 @@ from google.api_core import exceptions as google_exceptions
 from sqlalchemy import and_, func, or_, text
 
 from research_environment_api.modules.app import app
+from research_environment_api.modules.identities import identity_key
 from research_environment_api.modules.logger import logger
 from research_environment_api.modules.sharing_management import (
     access,
@@ -57,6 +58,7 @@ from research_environment_api.modules.sharing_management.exceptions import (
     SharingError,
     SignatureMismatchError,
     TooLargeError,
+    TooManyPendingError,
     ValidationFailuresExceededError,
     ValidatorFailedError,
 )
@@ -120,7 +122,7 @@ def quick_exportability(object_name: str, size: Optional[int]):
         return False, FormatNotAllowedError.code
     if not size or size <= 0:
         return False, SignatureMismatchError.code
-    if size > cfg.max_bytes:
+    if size > cfg.size_cap:
         return False, TooLargeError.code
     return True, None
 
@@ -129,17 +131,20 @@ def export_settings() -> dict:
     try:
         cfg = _load_config()
     except ExportUnavailableError:
+        # Settings that do not load: export is off and nothing is offered.
         return {
             "enabled": False,
             "allowed_extensions": [],
-            "max_bytes": export_config.DEFAULT_MAX_BYTES,
-            "link_expiry_seconds": export_config.DEFAULT_LINK_EXPIRY_SECONDS,
+            "max_bytes": 0,
+            "link_expiry_seconds": 0,
+            "release_mode": None,
         }
     return {
         "enabled": cfg.enabled,
         "allowed_extensions": effective_extensions(cfg),
-        "max_bytes": cfg.max_bytes,
-        "link_expiry_seconds": cfg.link_expiry_seconds,
+        "max_bytes": cfg.size_cap,
+        "link_expiry_seconds": cfg.link_seconds,
+        "release_mode": cfg.release_mode,
     }
 
 
@@ -167,6 +172,9 @@ class _Record:
     export_object: Optional[str] = None
     export_generation: Optional[int] = None
     link_expires_at: Optional[datetime] = None
+    project_number: Optional[str] = None
+    check_summary: Optional[str] = None
+    hold_expires_at: Optional[datetime] = None
 
     COLUMNS = (
         "user_email",
@@ -189,10 +197,15 @@ class _Record:
         "export_object",
         "export_generation",
         "link_expires_at",
+        "project_number",
+        "check_summary",
+        "hold_expires_at",
     )
 
     def columns(self) -> dict:
-        return {name: getattr(self, name) for name in self.COLUMNS}
+        values = {name: getattr(self, name) for name in self.COLUMNS}
+        values["user_key"] = identity_key(self.user_email)
+        return values
 
     def log_payload(self) -> dict:
         payload = {"event": "model_export", "export_id": str(self.export_id)}
@@ -228,6 +241,20 @@ class RecordNotStoredError(Exception):
     pass
 
 
+def user_filter(user_email: str):
+    """The rows of the same user under the identity rule: by the stored
+    identity key, or by the address (case aside) for rows stored without
+    one."""
+    return or_(
+        models.ExportRecord.user_key == identity_key(user_email),
+        and_(
+            models.ExportRecord.user_key.is_(None),
+            func.lower(models.ExportRecord.user_email)
+            == str(user_email or "").strip().lower(),
+        ),
+    )
+
+
 def _store_final(record: _Record, required: bool = False):
     """Insert or update the record's row, then log it. With ``required`` a
     failed write raises RecordNotStoredError and nothing is logged as done."""
@@ -240,6 +267,8 @@ def _store_final(record: _Record, required: bool = False):
                         id=record.export_id, created_at=record.created_at
                     )
                     session.add(row)
+                if row.decision != record.decision:
+                    row.state_changed_at = datetime.now(timezone.utc)
                 for name, value in record.columns().items():
                     setattr(row, name, value)
     except Exception:
@@ -260,15 +289,35 @@ def _stale_before(record: _Record, cfg) -> datetime:
     return record.created_at - timedelta(
         seconds=cfg.validation_slot_wait_seconds
         + cfg.validator_timeout_seconds
-        + cfg.copy_allowance_seconds
+        + cfg.copy_seconds
     )
 
 
 def _counted(record: _Record, cfg):
-    """Rows that count towards the volume limits: allowed, and pending rows
-    that are not stale."""
+    """Rows that count towards the volume limits: allowed and released, held
+    rows inside their hold, and pending rows that are not stale."""
     return or_(
-        models.ExportRecord.decision == ExportDecision.ALLOWED.value,
+        models.ExportRecord.decision.in_(
+            [ExportDecision.ALLOWED.value, ExportDecision.RELEASED.value]
+        ),
+        and_(
+            models.ExportRecord.decision == ExportDecision.PENDING_RELEASE.value,
+            models.ExportRecord.hold_expires_at > record.created_at,
+        ),
+        and_(
+            models.ExportRecord.decision == PENDING,
+            models.ExportRecord.created_at >= _stale_before(record, cfg),
+        ),
+    )
+
+
+def _held(record: _Record, cfg):
+    """Requests of the user waiting for review, or still being checked."""
+    return or_(
+        and_(
+            models.ExportRecord.decision == ExportDecision.PENDING_RELEASE.value,
+            models.ExportRecord.hold_expires_at > record.created_at,
+        ),
         and_(
             models.ExportRecord.decision == PENDING,
             models.ExportRecord.created_at >= _stale_before(record, cfg),
@@ -290,7 +339,7 @@ def _check_refusal_budget(record: _Record, cfg):
         refusals = (
             session.query(func.count(models.ExportRecord.id))
             .filter(
-                models.ExportRecord.user_email == record.user_email,
+                user_filter(record.user_email),
                 models.ExportRecord.decision == ExportDecision.REFUSED.value,
                 models.ExportRecord.reason.in_(COUNTED_REFUSALS),
                 models.ExportRecord.created_at >= _window_start(record, cfg),
@@ -317,7 +366,7 @@ def _check_failure_budget(record: _Record, cfg):
                 func.min(models.ExportRecord.created_at),
             )
             .filter(
-                models.ExportRecord.user_email == record.user_email,
+                user_filter(record.user_email),
                 models.ExportRecord.decision == ExportDecision.REFUSED.value,
                 models.ExportRecord.reason == VALIDATOR_FAILURE,
                 models.ExportRecord.created_at >= _window_start(record, cfg),
@@ -346,7 +395,7 @@ def _previous_export(record: _Record, cfg):
         rows = (
             session.query(models.ExportRecord)
             .filter(
-                models.ExportRecord.user_email == record.user_email,
+                user_filter(record.user_email),
                 models.ExportRecord.bucket_name == record.bucket_name,
                 models.ExportRecord.object_name == record.object_name,
                 models.ExportRecord.object_generation == record.object_generation,
@@ -381,12 +430,24 @@ def _aware(moment: datetime) -> datetime:
 def _reserve(record: _Record, cfg: export_config.ExportConfig):
     """Check the per-user limit and, if it allows the request, insert the
     record as pending so concurrent requests by the same user see it.
-    Serialised per user with a transaction-level advisory lock."""
+    Serialised per user with a transaction-level advisory lock. While exports
+    are held, a request of the same user for the same object generation that
+    is being checked, held, released or denied is returned instead (nothing
+    is inserted)."""
     window_start = _window_start(record, cfg)
     with app.database_session() as session:
         with session.begin():
             # Locks in a fixed order (user, then bucket): no deadlocks.
-            _lock(session, f"model_export:{record.user_email}")
+            _lock(session, f"model_export:{identity_key(record.user_email)}")
+            if cfg.holds_for_release:
+                from research_environment_api.modules.sharing_management import (
+                    export_release,
+                )
+
+                existing = export_release.matching_request(session, record, cfg)
+                if existing is not None:
+                    session.expunge(existing)
+                    return existing
             if cfg.bucket_limit_bytes > 0:
                 _lock(session, f"model_export_bucket:{record.bucket_name}")
                 bucket_bytes = (
@@ -413,15 +474,15 @@ def _reserve(record: _Record, cfg: export_config.ExportConfig):
                     func.min(models.ExportRecord.created_at),
                 )
                 .filter(
-                    models.ExportRecord.user_email == record.user_email,
+                    user_filter(record.user_email),
                     _counted(record, cfg),
                     models.ExportRecord.created_at >= window_start,
                 )
                 .one()
             )
             over_bytes = (
-                cfg.user_limit_bytes > 0
-                and used_bytes + (record.size_bytes or 0) > cfg.user_limit_bytes
+                cfg.user_volume_limit > 0
+                and used_bytes + (record.size_bytes or 0) > cfg.user_volume_limit
             )
             over_count = (
                 cfg.user_limit_count > 0 and used_count + 1 > cfg.user_limit_count
@@ -445,10 +506,26 @@ def _reserve(record: _Record, cfg: export_config.ExportConfig):
                     detail=(f"window use {used_bytes} bytes / {used_count} exports"),
                     retry_after_seconds=retry_after,
                 )
-            row = models.ExportRecord(id=record.export_id, created_at=record.created_at)
+            if cfg.holds_for_release and cfg.max_pending_per_user > 0:
+                held = (
+                    session.query(func.count(models.ExportRecord.id))
+                    .filter(
+                        user_filter(record.user_email),
+                        _held(record, cfg),
+                    )
+                    .scalar()
+                )
+                if held >= cfg.max_pending_per_user:
+                    raise TooManyPendingError(detail=f"{held} requests held")
+            row = models.ExportRecord(
+                id=record.export_id,
+                created_at=record.created_at,
+                state_changed_at=record.created_at,
+            )
             for name, value in record.columns().items():
                 setattr(row, name, value)
             session.add(row)
+    return None
 
 
 # --------------------------------------------------------------------------
@@ -495,8 +572,14 @@ def _sign(copy_blob, filename: str, generation: int, cfg) -> tuple:
     return signed_url, expires_at
 
 
+def _project_number(bucket) -> Optional[str]:
+    number = getattr(bucket, "project_number", None)
+    return str(number) if isinstance(number, int) or str(number).isdigit() else None
+
+
 def _payload(record: _Record, signed_url: str, cfg) -> dict:
     return {
+        "state": record.decision,
         "export_id": str(record.export_id),
         "signed_url": signed_url,
         "expires_at": record.link_expires_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -540,23 +623,31 @@ def _reissue(previous, record: _Record, cfg) -> Optional[dict]:
     return _payload(record, signed_url, cfg)
 
 
-def _copy_to_export_bucket(source_blob, record: _Record, cfg) -> object:
-    storage_client = app.config.google_cloud_storage_client
-    export_bucket = storage_client.bucket(cfg.bucket)
+def copy_name(record: _Record) -> str:
+    """The audit copy's object name: fixed by the record, so a repeated copy
+    of the same request names the same object."""
     filename = record.object_name.rsplit("/", 1)[-1]
     day = record.created_at.strftime("%Y/%m/%d")
-    destination = export_bucket.blob(
-        f"{EXPORT_PREFIX}/{day}/{record.export_id}/{filename}"
-    )
-    destination.content_type = "application/octet-stream"
-    destination.metadata = {
+    return f"{EXPORT_PREFIX}/{day}/{record.export_id}/{filename}"
+
+
+def copy_metadata(record: _Record) -> dict:
+    """Object metadata of the audit copy: identifiers only (the record holds
+    the requester and the source)."""
+    return {
         "export_id": str(record.export_id),
-        "user_email": record.user_email,
-        "source_bucket": record.bucket_name,
-        "source_object": record.object_name,
         "source_generation": str(record.object_generation),
+        "source_crc32c": record.crc32c or "",
         "format": record.format or "",
     }
+
+
+def _copy_to_export_bucket(source_blob, record: _Record, cfg) -> object:
+    storage_client = app.config.google_cloud_storage_client
+    export_bucket = storage_client.bucket(record.export_bucket or cfg.bucket)
+    destination = export_bucket.blob(copy_name(record))
+    destination.content_type = "application/octet-stream"
+    destination.metadata = copy_metadata(record)
     token = None
     while True:
         # Large or cross-region copies take several calls.
@@ -640,10 +731,10 @@ def export_object(request: entities.ExportSharedBucketObject) -> dict:
         record.format = validator.name
         if not blob.size:
             raise SignatureMismatchError("The file is empty.", detail="empty file")
-        if blob.size > cfg.max_bytes:
+        if blob.size > cfg.size_cap:
             raise TooLargeError(
                 f"The file is larger than the export limit "
-                f"({cfg.max_bytes / 1024**3:.3g} GiB)."
+                f"({cfg.size_cap / 1024**3:.3g} GiB)."
             )
         if blob.content_encoding:
             raise SignatureMismatchError(
@@ -651,7 +742,17 @@ def export_object(request: entities.ExportSharedBucketObject) -> dict:
                 detail=f"content-encoding {blob.content_encoding}",
             )
 
+        record.project_number = _project_number(bucket)
         previous, in_progress = _previous_export(record, cfg)
+        if cfg.holds_for_release:
+            from research_environment_api.modules.sharing_management import (
+                export_release,
+            )
+
+            existing = export_release.existing_request(record, cfg)
+            if existing is not None:
+                return export_release.existing_payload(existing)
+            previous = None
         if previous is not None:
             payload = _reissue(previous, record, cfg)
             if payload is not None:
@@ -671,17 +772,34 @@ def export_object(request: entities.ExportSharedBucketObject) -> dict:
             cfg.validation_slot_wait_seconds,
             cfg.validation_lock_dir,
         ):
-            _reserve(record, cfg)
+            existing = _reserve(record, cfg)
+            if existing is not None:
+                from research_environment_api.modules.sharing_management import (
+                    export_release,
+                )
+
+                return export_release.existing_payload(existing)
             result = export_runner.run_validator(
                 record.extension,
                 blob.size,
                 _read_range_for(blob, blob.generation),
                 export_config.validator_limits(cfg),
                 cfg.validator_memory_bytes,
-                cfg.validator_timeout_seconds,
+                cfg.validation_timeout_seconds,
                 isolate=cfg.validator_isolation,
             )
         record.content_check = result.content_check
+        if result.summary is not None:
+            record.check_summary = json.dumps(result.summary)
+
+        if cfg.holds_for_release:
+            # The audit copy of a held export is made by a background task;
+            # the request returns while the record is still being checked.
+            from research_environment_api.modules.sharing_management import (
+                export_release,
+            )
+
+            return export_release.start_copy(record, cfg)
 
         try:
             copy = _copy_to_export_bucket(blob, record, cfg)
@@ -705,6 +823,9 @@ def export_object(request: entities.ExportSharedBucketObject) -> dict:
         _commit_allowed(record)
         return _payload(record, signed_url, cfg)
     except SharingError as error:
+        if getattr(error, "about_an_earlier_request", False):
+            # Answered from an existing record: no new record.
+            raise
         record.decision = ExportDecision.REFUSED.value
         record.reason = getattr(error, "record_reason", error.code)
         record.detail = (error.extra.pop("detail", None) or error.message)[:500]

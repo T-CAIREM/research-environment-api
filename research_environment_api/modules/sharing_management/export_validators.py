@@ -198,6 +198,7 @@ class Limits:
     max_gguf_alignment: int = 1024 * 1024
     decompressed_max_bytes: int = 1024 * 1024 * 1024
     member_inflate_max_bytes: int = 256 * 1024 * 1024
+    lz4_max_bytes: int = 32 * 1024 * 1024
     text_budget_bytes: int = 80 * 1024
     text_budgets: tuple = DEFAULT_TEXT_BUDGETS
     row_lines: int = 16
@@ -965,6 +966,9 @@ class Ledger:
         self.ranges: list = []
         self.rng = random.Random(int.from_bytes(os.urandom(16), "little"))
         self.windows_checked = 0
+        self.payload_total = 0
+        self.payload_checked = 0
+        self.unchecked: list = []
 
     # -- text ---------------------------------------------------------------
 
@@ -1004,6 +1008,38 @@ class Ledger:
             if piece:
                 self.values.append(piece.replace("\\n", "\n").replace("\\r", "\n"))
 
+    def note_unchecked(self, code: str, text: str):
+        """A part of the file the checks did not read, for the reviewer: a
+        stable code and its description."""
+        if all(entry["code"] != code for entry in self.unchecked):
+            self.unchecked.append({"code": code, "text": text})
+
+    def summary(self) -> dict:
+        """What the checks found and what they covered, for a reviewer."""
+        counts = row_signature_counts("\n".join(self.values)) if self.values else {}
+        checked = min(self.payload_checked, self.payload_total)
+        unchecked = list(self.unchecked)
+        if checked < self.payload_total:
+            unchecked.insert(
+                0,
+                {
+                    "code": "payload_partly_read",
+                    "text": f"numeric payload read in part: {checked} of "
+                    f"{self.payload_total} bytes",
+                },
+            )
+        return {
+            "text_bytes": self.text_bytes,
+            "text_budget": self.budget,
+            "row_lines_max": max(counts.values()) if counts else 0,
+            "payload_windows": self.windows_checked,
+            "payload_result": "no text found",
+            "payload_bytes": self.payload_total,
+            "payload_checked_bytes": checked,
+            "fully_checked": not unchecked,
+            "unchecked": unchecked,
+        }
+
     def check_rows(self):
         if not self.values:
             return
@@ -1027,19 +1063,24 @@ class Ledger:
 
     def _check_window(self, window: bytes, what: str):
         self.windows_checked += 1
+        self.payload_checked += len(window)
         if is_text_like(window):
             raise _refuse(f"text found in the {what}", TEXT_IN_WEIGHTS)
 
-    def payload_bytes(self, data: bytes, what: str):
+    def payload_bytes(self, data: bytes, what: str, count: bool = True):
         """Check payload held in memory for text."""
         n = len(data)
+        if count:
+            self.payload_total += n
         size = self.limits.window_bytes
         if n <= self.limits.read_all_payload_bytes:
+            before = self.payload_checked
             for start in range(0, n, size):
                 piece = data[start : start + size]
                 if len(piece) < size and start:
                     piece = data[max(0, n - size) :]
                 self._check_window(piece, what)
+            self.payload_checked = before + n
             return
         for _ in range(self._window_count(n)):
             start = self.rng.randrange(0, n - size + 1)
@@ -1060,6 +1101,7 @@ class Ledger:
             self.payload_bytes(reader.memory[start : start + n], what)
             return
         size = self.limits.window_bytes
+        self.payload_total += n
         if n <= self.limits.read_all_payload_bytes:
             remaining = n
             while remaining > 0:
@@ -1092,6 +1134,7 @@ class Ledger:
             total = sum(e - s for s, e in merged)
             if total <= 0:
                 continue
+            self.payload_total += total
             if total <= self.limits.read_all_payload_bytes:
                 pieces = [(s, e - s) for s, e in merged]
                 spans, where = coalesce(pieces)
@@ -1100,7 +1143,7 @@ class Ledger:
                     blobs[m][off : off + length]
                     for (m, off), (_, length) in zip(where, pieces)
                 )
-                self.payload_bytes(data, "payload")
+                self.payload_bytes(data, "payload", count=False)
                 continue
             prefix = [0]
             for s, e in merged:
@@ -2419,6 +2462,7 @@ class ValidationResult:
     format: str
     content_check: str
     detail: Optional[str] = None
+    summary: Optional[dict] = None
 
 
 class Validator:
@@ -2464,7 +2508,9 @@ class Validator:
             EOFError,
         ):
             raise _mismatch(self, "malformed structure")
-        return ValidationResult(self.name, ContentCheck.PASSED)
+        return ValidationResult(
+            self.name, ContentCheck.PASSED, summary=ledger.summary()
+        )
 
 
 def _bounded_product(dims, ceiling: int) -> Optional[int]:
@@ -3999,6 +4045,10 @@ class KerasValidator(Validator):
                     )
                 charge_json(ledger, parsed, entry.name)
             elif entry.name == self.WEIGHTS:
+                if entry.method == 0:
+                    ledger.note_unchecked(
+                        "zip_crc_weights_member", "zip CRC of the weights member"
+                    )
                 weights = _Hdf5(
                     member_reader(reader, entry, limits, self), limits, ledger, self
                 )
@@ -4114,6 +4164,10 @@ class PytorchValidator(Validator):
             ):
                 raise _mismatch(self, "tensor data member does not match its storage")
             ledger.payload_range(reader, entry.data_start, entry.data_end)
+        if storages:
+            ledger.note_unchecked(
+                "zip_crc_tensor_members", "zip CRC of the tensor data members"
+            )
 
     def _check_legacy(self, reader, limits, ledger):
         stream = Stream(reader)
@@ -4159,6 +4213,16 @@ class PickleValidator(Validator):
             raise _mismatch(self, "bytes after the end of the pickle")
 
 
+def _check_stream_size(reader, kind: str, limits: Limits):
+    """A compressed file is read and decompressed whole: one larger than the
+    read budget (or, for the pure-Python LZ4 decoder, than lz4_max_bytes)
+    cannot be checked within the limits."""
+    if reader.size > limits.read_budget_bytes:
+        raise _limit("compressed file larger than the checks can read")
+    if kind == "lz4" and reader.size > limits.lz4_max_bytes:
+        raise _limit("LZ4-compressed file larger than the checks can read")
+
+
 class JoblibValidator(Validator):
     """joblib files are pickles, optionally compressed (zlib, gzip, bz2, xz,
     lzma, lz4), with NumPy array data written raw between pickle opcodes. The
@@ -4177,6 +4241,7 @@ class JoblibValidator(Validator):
             kind = compression_of(head)
             if kind is None:
                 raise _mismatch(self, "not a pickle or a compressed pickle")
+            _check_stream_size(reader, kind, limits)
             try:
                 start = DecompressedStream(reader, kind, 64).read(2)
             except (Truncated,) + DECOMPRESSION_ERRORS:
@@ -4562,6 +4627,7 @@ class RdsValidator(Validator):
         kind = compression_of(head)
         if kind not in ("gzip", "bz2", "xz"):
             raise _mismatch(self, "no R serialisation header")
+        _check_stream_size(reader, kind, limits)
         try:
             start = DecompressedStream(reader, kind, 64).read(2)
         except (Truncated,) + DECOMPRESSION_ERRORS:

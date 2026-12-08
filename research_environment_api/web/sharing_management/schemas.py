@@ -104,6 +104,7 @@ class ExportSharedBucketObjectRequest(Schema):
 
 
 class ExportSharedBucketObjectResponse(Schema):
+    state = fields.Str()
     export_id = fields.Str(required=True)
     signed_url = fields.Str(required=True)
     expires_at = fields.Str(required=True)
@@ -120,3 +121,102 @@ class ExportSettings(Schema):
     allowed_extensions = fields.List(fields.Str(), required=True)
     max_bytes = fields.Int(required=True)
     link_expiry_seconds = fields.Int(required=True)
+    release_mode = fields.Str(allow_none=True)
+
+
+class ExportRequestView(Schema):
+    """An export request as its requester sees it."""
+
+    export_id = fields.Str(required=True)
+    state = fields.Str(required=True)
+    code = fields.Str()
+    filename = fields.Str()
+    bucket_name = fields.Str()
+    object_name = fields.Str()
+    size = fields.Int(allow_none=True)
+    format = fields.Str(allow_none=True)
+    requested_at = fields.Str(allow_none=True)
+    hold_expires_at = fields.Str(allow_none=True)
+    reviewed_at = fields.Str(allow_none=True)
+    # Links can be obtained until then; a link issued before it works for
+    # its own lifetime, which can end after it.
+    link_window_ends_at = fields.Str(allow_none=True)
+    deny_reason = fields.Str(allow_none=True)
+    deny_note = fields.Str(allow_none=True)
+    # For state expired: unreviewed (nobody reviewed it in time) or
+    # link_window (released, and the time to obtain links has ended).
+    expired_reason = fields.Str(allow_none=True)
+    error = fields.Str(allow_none=True)
+
+
+class ExportRequestList(Schema):
+    exports = fields.List(fields.Nested(ExportRequestView), required=True)
+
+
+class ExportLinkRequest(Schema):
+    user_email = fields.Str(required=True, validate=validate.Email())
+
+
+class ExportAction(Schema):
+    action = fields.Str()
+    actor = fields.Str()
+    at = fields.Str(allow_none=True)
+    deny_reason = fields.Str(allow_none=True)
+    note = fields.Str(allow_none=True)
+
+
+class ExportReviewView(ExportRequestView):
+    """An export request as a reviewer sees it."""
+
+    user_email = fields.Str()
+    workspace_project_number = fields.Str(allow_none=True)
+    object_generation = fields.Int(allow_none=True)
+    crc32c = fields.Str(allow_none=True)
+    md5_hash = fields.Str(allow_none=True)
+    check_summary = fields.Dict(allow_none=True)
+    history = fields.Dict()
+    reviewed_by = fields.Str(allow_none=True)
+    review_note = fields.Str(allow_none=True)
+    # When the request entered its state; the review queue is ordered by it.
+    state_changed_at = fields.Str(allow_none=True)
+    actions = fields.List(fields.Nested(ExportAction))
+
+
+class ExportReviewList(Schema):
+    exports = fields.List(fields.Nested(ExportReviewView), required=True)
+    total = fields.Int(required=True)
+    next_cursor = fields.Str(allow_none=True)
+
+
+NOTE_MAX_LENGTH = 1000
+
+
+class ExportStaffRequest(Schema):
+    staff_email = fields.Str(required=True, validate=validate.Email())
+
+
+class ExportReviewRequest(ExportStaffRequest):
+    note = fields.Str(
+        load_default=None,
+        allow_none=True,
+        validate=validate.Length(max=NOTE_MAX_LENGTH),
+    )
+
+
+class ExportDenyRequest(ExportReviewRequest):
+    deny_reason = fields.Str(required=True)
+    requester_note = fields.Str(
+        load_default=None,
+        allow_none=True,
+        validate=validate.Length(max=NOTE_MAX_LENGTH),
+    )
+
+
+class ExportInspectRequest(ExportStaffRequest):
+    pass
+
+
+class ExportInspectResponse(Schema):
+    signed_url = fields.Str(required=True)
+    expires_at = fields.Str(required=True)
+    expires_in = fields.Int(required=True)

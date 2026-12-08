@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Optional
 
-from sqlalchemy import BigInteger, DateTime, Enum, String, func
+from sqlalchemy import UUID, BigInteger, DateTime, Enum, String, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from research_environment_api.modules.model import ScopedModel
@@ -25,10 +25,15 @@ class SharingData(Base):
 
 class ExportRecord(Base):
     """One row per model-file export request. ``decision`` is ``pending`` while
-    a request is being checked and copied, then ``allowed`` or ``refused``;
-    ``reissued`` is a new link for a copy already made. Pending and allowed
-    rows count towards the volume limits; refused rows towards the refusal
-    budget."""
+    a request is being checked and copied, then ``refused``, ``allowed``
+    (link issued at once) or ``pending_release`` (held for staff review), and
+    a held request becomes ``released``, ``denied`` or ``expired``.
+    ``reissued`` is a new link for a copy already made. Pending, allowed,
+    pending_release and released rows count towards the volume limits;
+    refused rows towards the refusal budget. ``user_key`` is the requester's
+    identity key (identities.identity_key), the column every per-user lookup
+    filters on; ``state_changed_at`` is when the record entered its current
+    ``decision``."""
 
     __local_tablename__ = "export_records"
 
@@ -49,7 +54,7 @@ class ExportRecord(Base):
     extension: Mapped[Optional[str]] = mapped_column(String(), nullable=True)
     format: Mapped[Optional[str]] = mapped_column(String(), nullable=True)
     user_role: Mapped[Optional[str]] = mapped_column(String(), nullable=True)
-    decision: Mapped[str] = mapped_column(String(), nullable=False)
+    decision: Mapped[str] = mapped_column(String(), nullable=False, index=True)
     reason: Mapped[Optional[str]] = mapped_column(String(), nullable=True)
     detail: Mapped[Optional[str]] = mapped_column(String(), nullable=True)
     content_check: Mapped[Optional[str]] = mapped_column(String(), nullable=True)
@@ -61,3 +66,36 @@ class ExportRecord(Base):
     link_expires_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    project_number: Mapped[Optional[str]] = mapped_column(String(), nullable=True)
+    check_summary: Mapped[Optional[str]] = mapped_column(String(), nullable=True)
+    hold_expires_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    reviewed_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    reviewed_by: Mapped[Optional[str]] = mapped_column(String(), nullable=True)
+    deny_reason: Mapped[Optional[str]] = mapped_column(String(), nullable=True)
+    review_note: Mapped[Optional[str]] = mapped_column(String(), nullable=True)
+    deny_note: Mapped[Optional[str]] = mapped_column(String(), nullable=True)
+    user_key: Mapped[Optional[str]] = mapped_column(String(), nullable=True, index=True)
+    state_changed_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+
+class ExportActionRecord(Base):
+    """One row per staff action on an export request (release, deny,
+    inspection link), per link issued to the requester after release, and per
+    expiry of an unreviewed request."""
+
+    __local_tablename__ = "export_actions"
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    export_id: Mapped[str] = mapped_column(UUID(), nullable=False, index=True)
+    action: Mapped[str] = mapped_column(String(), nullable=False)
+    actor: Mapped[str] = mapped_column(String(), nullable=False)
+    deny_reason: Mapped[Optional[str]] = mapped_column(String(), nullable=True)
+    note: Mapped[Optional[str]] = mapped_column(String(), nullable=True)

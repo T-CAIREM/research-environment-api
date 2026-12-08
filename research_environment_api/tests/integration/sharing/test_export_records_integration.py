@@ -42,7 +42,12 @@ def record(size):
 
 
 def test_limit_counts_pending_and_allowed_rows(sessions, db_engine):
-    cfg = replace(export_config.load(), user_limit_bytes=100, user_limit_count=0)
+    cfg = replace(
+        export_config.load(),
+        release_mode="auto",
+        user_limit_bytes=100,
+        user_limit_count=0,
+    )
 
     first = record(60)
     export._reserve(first, cfg)
@@ -69,7 +74,12 @@ def test_limit_counts_pending_and_allowed_rows(sessions, db_engine):
 
 
 def test_count_limit(sessions):
-    cfg = replace(export_config.load(), user_limit_bytes=0, user_limit_count=2)
+    cfg = replace(
+        export_config.load(),
+        release_mode="auto",
+        user_limit_bytes=0,
+        user_limit_count=2,
+    )
     export._reserve(record(1), cfg)
     export._reserve(record(1), cfg)
     with pytest.raises(QuotaExceededError):
@@ -79,6 +89,7 @@ def test_count_limit(sessions):
 def test_bucket_limit(sessions):
     cfg = replace(
         export_config.load(),
+        release_mode="auto",
         user_limit_bytes=0,
         user_limit_count=0,
         bucket_limit_bytes=100,

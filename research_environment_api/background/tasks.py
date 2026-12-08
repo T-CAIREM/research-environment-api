@@ -436,6 +436,43 @@ def export_datasets_total_usage_time():
 
 
 @shared_task
+def expire_held_exports():
+    """Mark export requests held for staff release past their hold deadline
+    as expired, released requests past their link window as expired, refuse
+    requests whose check never finished, queue stalled copies once more (then
+    refuse them), and delete the audit copies of denied, expired and refused
+    requests when MODEL_EXPORT_UNRELEASED_COPY_DAYS is set."""
+    from research_environment_api.modules.sharing_management import export_release
+
+    if not os.environ.get("MODEL_EXPORT_BUCKET", "").strip():
+        # Export is not configured here: nothing is read or written.
+        return None
+    results = []
+    for name in (
+        "expire_holds",
+        "sweep_unfinished_checks",
+        "sweep_stale_copies",
+        "delete_unreleased_copies",
+    ):
+        try:
+            results.append(getattr(export_release, name)())
+        except Exception as error:
+            logging.warning("Held exports %s: %s", name, type(error).__name__)
+            results.append(None)
+    return tuple(results)
+
+
+# Acknowledged when it ends and re-delivered if the worker dies: the copy is
+# idempotent (a copy already in place for the record is taken as done).
+@shared_task(acks_late=True, reject_on_worker_lost=True)
+def copy_held_export(export_id: str):
+    """Make the audit copy of a checked export and hold it for review."""
+    from research_environment_api.modules.sharing_management import export_release
+
+    return export_release.complete_copy(export_id)
+
+
+@shared_task
 def mark_monitoring_entry_for_stale_workbenches():
     with app.database_session() as session:
         with session.begin():
