@@ -93,6 +93,7 @@ def test_export_success(api, mocker, export_module):
         (exceptions.TooLargeError, 413),
         (exceptions.QuotaExceededError, 429),
         (exceptions.ExportUnavailableError, 503),
+        (exceptions.ExportBusyError, 503),
     ],
 )
 def test_export_refusals(api, mocker, export_module, error, status):

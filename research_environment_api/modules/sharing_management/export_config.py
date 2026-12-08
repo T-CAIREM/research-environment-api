@@ -6,6 +6,7 @@ only when MODEL_EXPORT_BUCKET is set AND the caller allow-list is enforced
 (API_CALLER_ALLOWLIST_MODE=enforce with API_ALLOWED_CALLERS non-empty).
 """
 
+import tempfile
 from dataclasses import dataclass
 from os import environ
 
@@ -22,7 +23,9 @@ DEFAULT_USER_REFUSAL_LIMIT = 20
 DEFAULT_BUCKET_LIMIT_BYTES = 0
 DEFAULT_HEADER_MAX_BYTES = 4 * 1024**2
 DEFAULT_READ_BUDGET_BYTES = 256 * 1024**2
-DEFAULT_VALIDATOR_MEMORY_BYTES = 1024**3
+DEFAULT_VALIDATOR_MEMORY_BYTES = 768 * 1024**2
+DEFAULT_VALIDATION_SLOTS = 1
+DEFAULT_VALIDATION_SLOT_WAIT_SECONDS = 5
 DEFAULT_VALIDATOR_TIMEOUT_SECONDS = 60
 
 
@@ -61,6 +64,9 @@ class ExportConfig:
     validator_memory_bytes: int = DEFAULT_VALIDATOR_MEMORY_BYTES
     validator_timeout_seconds: int = DEFAULT_VALIDATOR_TIMEOUT_SECONDS
     validator_isolation: bool = True
+    validation_slots: int = DEFAULT_VALIDATION_SLOTS
+    validation_slot_wait_seconds: int = DEFAULT_VALIDATION_SLOT_WAIT_SECONDS
+    validation_lock_dir: str = ""
     model_modules: tuple = ()
 
     @property
@@ -139,6 +145,17 @@ def load() -> ExportConfig:
             != "inline"
         ),
         model_modules=_modules(),
+        validation_slots=_int(
+            "MODEL_EXPORT_VALIDATION_SLOTS", DEFAULT_VALIDATION_SLOTS
+        ),
+        validation_slot_wait_seconds=_int(
+            "MODEL_EXPORT_VALIDATION_SLOT_WAIT_SECONDS",
+            DEFAULT_VALIDATION_SLOT_WAIT_SECONDS,
+        ),
+        validation_lock_dir=(
+            environ.get("MODEL_EXPORT_VALIDATION_LOCK_DIR", "").strip()
+            or tempfile.gettempdir()
+        ),
     )
 
 

@@ -574,3 +574,34 @@ class TestIsolatedRun:
                 0.001,
             )
         assert info.value.extra["detail"] == "check timed out"
+
+
+class TestBusy:
+    def test_no_slot_is_a_retryable_refusal_that_reserves_nothing(
+        self, env, bucket, records, mocker
+    ):
+        add(bucket, "models/model.safetensors", safetensors_bytes())
+        mocker.patch.object(
+            export.export_slots,
+            "validation_slot",
+            side_effect=exceptions.ExportBusyError(retry_after_seconds=10),
+        )
+        error = refused(request(), "export_busy")
+        assert error.extra["retry_after_seconds"] == 10
+        assert records.reserved == []
+        assert records.stored[-1].reason == "export_busy"
+        assert "export_busy" in export.UNCOUNTED_REFUSALS
+
+    def test_slot_is_held_during_reservation_and_check(
+        self, env, bucket, records, tmp_path, monkeypatch
+    ):
+        add(bucket, "models/model.safetensors", safetensors_bytes())
+        monkeypatch.setenv("MODEL_EXPORT_VALIDATION_LOCK_DIR", str(tmp_path))
+        monkeypatch.setenv("MODEL_EXPORT_VALIDATION_SLOT_WAIT_SECONDS", "0")
+        from research_environment_api.modules.sharing_management import export_slots
+
+        with export_slots.validation_slot(1, 0, str(tmp_path)):
+            refused(request(), "export_busy")
+        assert records.reserved == []
+        export.export_object(request())
+        assert records.stored[-1].decision == "allowed"

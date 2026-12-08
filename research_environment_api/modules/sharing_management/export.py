@@ -39,6 +39,7 @@ from research_environment_api.modules.sharing_management import (
     entities,
     export_config,
     export_runner,
+    export_slots,
     export_validators,
     models,
 )
@@ -184,7 +185,7 @@ class _Record:
 REISSUED = "reissued"
 # Refusals that do not count towards the per-user refusal budget: limits and
 # the service's own unavailability.
-UNCOUNTED_REFUSALS = ("quota_exceeded", "export_unavailable")
+UNCOUNTED_REFUSALS = ("quota_exceeded", "export_unavailable", "export_busy")
 
 
 class RecordNotStoredError(Exception):
@@ -562,17 +563,24 @@ def export_object(request: entities.ExportSharedBucketObject) -> dict:
                 retry_after_seconds=30,
             )
 
-        _reserve(record, cfg)
-
-        result = export_runner.run_validator(
-            record.extension,
-            blob.size,
-            _read_range_for(blob, blob.generation),
-            export_config.validator_limits(cfg),
-            cfg.validator_memory_bytes,
-            cfg.validator_timeout_seconds,
-            isolate=cfg.validator_isolation,
-        )
+        # One of a few pod-wide slots is held while the file is checked; a
+        # request that gets none in time is refused export_busy before any
+        # quota is reserved.
+        with export_slots.validation_slot(
+            cfg.validation_slots,
+            cfg.validation_slot_wait_seconds,
+            cfg.validation_lock_dir,
+        ):
+            _reserve(record, cfg)
+            result = export_runner.run_validator(
+                record.extension,
+                blob.size,
+                _read_range_for(blob, blob.generation),
+                export_config.validator_limits(cfg),
+                cfg.validator_memory_bytes,
+                cfg.validator_timeout_seconds,
+                isolate=cfg.validator_isolation,
+            )
         record.content_check = result.content_check
 
         try:

@@ -78,3 +78,9 @@ class ExportUnavailableError(SharingError):
     code = "export_unavailable"
     status = 503
     default_message = "Export is not available right now."
+
+
+class ExportBusyError(SharingError):
+    code = "export_busy"
+    status = 503
+    default_message = "Exports are busy right now; try again in a moment."
