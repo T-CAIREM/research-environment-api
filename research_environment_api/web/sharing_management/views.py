@@ -70,6 +70,9 @@ def delete_shared_bucket():
     """
     body = request.get_json()
     shared_bucket_deletion_request = schemas.SharedBucketDeletionRequest().load(body)
+    ownership.require_acting_user(
+        shared_bucket_deletion_request.get("user_email"), "Bucket deletion"
+    )
     shared_bucket_deletion_entity = entities.SharedBucketDeletion(
         **shared_bucket_deletion_request
     )

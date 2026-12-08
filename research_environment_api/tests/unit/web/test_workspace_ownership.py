@@ -80,6 +80,8 @@ def creation_records(mocker, monkeypatch):
     def state(project_id, email, build_type):
         if project_id not in records:
             return ownership.MISSING
+        if records[project_id] is LookupError:
+            return ownership.LOOKUP_FAILED
         return (
             ownership.MATCH
             if records[project_id].lower() == email.lower()
@@ -708,14 +710,63 @@ class TestCreationRecord:
         creation_records["share-owner-1"] = OTHER
         assert ownership.require_shared_workspace_owner("share-owner-1", OWNER)
         events = self.events(caplog)
-        assert [
-            (e["project_id"], e["kind"], e["outcome"], e["mode"]) for e in events
-        ] == [
-            ("ws-owner-1", "workspace", "missing", "log"),
-            ("share-owner-1", "shared_workspace", "different", "log"),
+        assert events == [
+            {
+                "event": "workspace_owner_record_mismatch",
+                "project_number": "123456",
+                "kind": "workspace",
+                "outcome": "missing",
+                "mode": "log",
+                "decision": "allowed",
+            },
+            {
+                "event": "workspace_owner_record_mismatch",
+                "project_number": "123456",
+                "kind": "shared_workspace",
+                "outcome": "different",
+                "mode": "log",
+                "decision": "allowed",
+            },
         ]
         logged = " ".join(r.getMessage() for r in caplog.records)
         assert OWNER not in logged and OTHER not in logged
+
+    def test_event_names_the_project_by_number_only(
+        self, projects, creation_records, caplog
+    ):
+        """A workspace project id starts with its owner's username; the event
+        carries the project number and nothing derived from the user."""
+        from research_environment_api.modules.workspace_management import entities
+
+        email = "jane.q.public.researcher@cloud.example.org"
+        created = entities.WorkspaceCreation(
+            user_email=email, user_groups=[], billing_account_id="ABC"
+        )
+        project_id = created.workspace_project_id
+        assert project_id.startswith("jane.q.public.r-")
+        projects[project_id] = project(project_id, owner="jane.q.public.researcher")
+        with pytest.raises(ownership.NotWorkspaceOwnerError):
+            ownership.require_workspace_owner(project_id, email)
+        (event,) = self.events(caplog)
+        assert event == {
+            "event": "workspace_owner_record_mismatch",
+            "project_number": "123456",
+            "kind": "workspace",
+            "outcome": "missing",
+            "mode": "enforce",
+            "decision": "refused",
+        }
+        logged = " ".join(r.getMessage() for r in caplog.records)
+        assert "jane" not in logged and project_id not in logged
+
+    def test_event_without_a_project_number(self, projects, creation_records, caplog):
+        projects["ws-owner-1"].name = "projects/ws-owner-1"
+        creation_records.pop("ws-owner-1")
+        with pytest.raises(ownership.NotWorkspaceOwnerError):
+            ownership.require_workspace_owner("ws-owner-1", OWNER)
+        (event,) = self.events(caplog)
+        assert "project_number" not in event and "project_id" not in event
+        assert "ws-owner-1" not in json.dumps(event)
 
     def test_matching_record_logs_nothing(self, projects, monkeypatch, caplog):
         monkeypatch.delenv("WORKSPACE_OWNER_RECORD_MODE")
@@ -746,6 +797,309 @@ class TestCreationRecord:
         monkeypatch.setenv("WORKSPACE_OWNER_RECORD_MODE", "enforce")
         with pytest.raises(ownership.OwnershipCheckUnavailableError):
             ownership.require_workspace_owner("ws-owner-1", OWNER)
+
+
+class TestStopWithoutACreationRecord:
+    """With the creation record enforced, the labelled owner of a workspace
+    that has no creation record may stop its workbenches. Every other action,
+    and every other record outcome, is decided as for any owner check."""
+
+    def call(self, api, method, path, user_email=OWNER, **extra):
+        return getattr(api, method)(
+            path, json=workbench_body(user_email, **extra), headers=AUTH
+        )
+
+    def test_stop_is_accepted_and_logged(
+        self, api, scheduled, creation_records, caplog
+    ):
+        creation_records.pop("ws-owner-1")
+        assert self.call(api, "put", "/workbench/stop").status_code == 200
+        scheduled["workbench_stop"].assert_called_once()
+        events = [
+            json.loads(r.getMessage())
+            for r in caplog.records
+            if ownership.RECORD_EVENT in r.getMessage()
+        ]
+        assert events == [
+            {
+                "event": "workspace_owner_record_mismatch",
+                "project_number": "123456",
+                "kind": "workspace",
+                "outcome": "missing",
+                "mode": "enforce",
+                "decision": "allowed",
+            }
+        ]
+
+    @pytest.mark.parametrize(
+        "method, path, key, extra", [r for r in ROUTES if r[1] != "/workbench/stop"]
+    )
+    def test_other_actions_need_the_record(
+        self, api, scheduled, creation_records, method, path, key, extra
+    ):
+        creation_records.pop("ws-owner-1")
+        response = self.call(api, method, path, **extra)
+        assert response.status_code == 403
+        assert response.get_json()["error"] == "not_authorized"
+        scheduled[key].assert_not_called()
+
+    def test_certificate_renewal_and_workspace_deletion_need_the_record(
+        self, api, scheduled, creation_records
+    ):
+        creation_records.pop("ws-owner-1")
+        renewal = api.put(
+            "/workbench/renew-ssl-certificate",
+            json={
+                "workspace_project_id": "ws-owner-1",
+                "workbench_resource_id": "rstudio-abc",
+                "user_email": OWNER,
+            },
+            headers=AUTH,
+        )
+        deletion = api.delete(
+            "/workspace/delete",
+            json={
+                "workspace_project_id": "ws-owner-1",
+                "billing_account_id": "A",
+                "user_email": OWNER,
+            },
+            headers=AUTH,
+        )
+        assert (renewal.status_code, deletion.status_code) == (403, 403)
+        scheduled["certificate"].assert_not_called()
+        scheduled["workspace_delete"].assert_not_called()
+
+    def test_stop_by_a_user_the_label_does_not_name(
+        self, api, scheduled, creation_records
+    ):
+        creation_records.pop("ws-owner-1")
+        assert self.call(api, "put", "/workbench/stop", OTHER).status_code == 403
+        scheduled["workbench_stop"].assert_not_called()
+
+    def test_stop_with_a_record_naming_someone_else(
+        self, api, scheduled, creation_records
+    ):
+        creation_records["ws-owner-1"] = OTHER
+        assert self.call(api, "put", "/workbench/stop").status_code == 403
+        scheduled["workbench_stop"].assert_not_called()
+
+    def test_stop_with_a_failed_record_lookup(self, api, scheduled, creation_records):
+        creation_records["ws-owner-1"] = LookupError
+        response = self.call(api, "put", "/workbench/stop")
+        assert response.status_code == 503
+        assert response.get_json()["error"] == "ownership_check_unavailable"
+        scheduled["workbench_stop"].assert_not_called()
+
+    def test_stop_in_a_sharing_project_or_unknown_project(
+        self, api, scheduled, creation_records
+    ):
+        creation_records.clear()
+        for project_id in ("share-owner-1", "missing"):
+            response = self.call(api, "put", "/workbench/stop", project_id=project_id)
+            assert response.status_code == 404
+        scheduled["workbench_stop"].assert_not_called()
+
+    def test_log_mode_is_unchanged(self, api, scheduled, creation_records, monkeypatch):
+        monkeypatch.setenv("WORKSPACE_OWNER_RECORD_MODE", "log")
+        creation_records.pop("ws-owner-1")
+        assert self.call(api, "put", "/workbench/stop").status_code == 200
+        assert self.call(api, "delete", "/workbench/destroy").status_code == 200
+
+
+class TestUsernameComparison:
+    """The acting user, the owner label and the creator in the creation record
+    are compared by username: the part of the email before the "@",
+    lower-cased."""
+
+    def test_username_of(self):
+        assert ownership.username_of("Jane.Doe@Example.org") == "jane.doe"
+        assert ownership.username_of("jane.doe") == "jane.doe"
+        assert ownership.username_of("") == ownership.username_of(None) == ""
+
+    @pytest.mark.parametrize(
+        "recorded, state",
+        [
+            ("owner@example.org", ownership.MATCH),
+            ("owner@former-domain.example", ownership.MATCH),
+            ("OWNER@Example.Org", ownership.MATCH),
+            ("owner.x@example.org", ownership.DIFFERENT),
+            ("other@example.org", ownership.DIFFERENT),
+            ("", ownership.DIFFERENT),
+            (None, ownership.DIFFERENT),
+        ],
+    )
+    def test_record_names_the_user_by_username(self, mock_db_session, recorded, state):
+        from research_environment_api.background.enums import BuildType
+
+        mock_db_session.query.return_value.filter.return_value = [(recorded,)]
+        assert RECORD_LOOKUP("p", OWNER, BuildType.WORKSPACE_CREATION) == state
+
+    def test_owner_whose_address_changed_keeps_the_workspace(
+        self, projects, mocker, mock_db_session
+    ):
+        """The record holds the address used at creation; the label holds the
+        username. The same username at a new address is the same owner."""
+        mocker.patch.object(ownership, "_creation_record_state", RECORD_LOOKUP)
+        mock_db_session.query.return_value.filter.return_value = [
+            ("owner@former-domain.example",)
+        ]
+        assert ownership.require_workspace_owner("ws-owner-1", "Owner@example.org")
+        with pytest.raises(ownership.NotWorkspaceOwnerError):
+            ownership.require_workspace_owner("ws-owner-1", "owner2@example.org")
+
+    def test_empty_username_owns_nothing(self, projects):
+        projects["ws-owner-1"].labels.pop("cloud_identity_username")
+        for email in ("@example.org", "", None):
+            with pytest.raises(ownership.NotWorkspaceOwnerError):
+                ownership.require_workspace_owner("ws-owner-1", email)
+
+
+class TestActingUserRequired:
+    """ACTING_USER_REQUIRED makes the optional acting-user field required."""
+
+    WORKBENCH = {"workspace_project_id": "ws-owner-1", "service_account_name": "sa-1"}
+    NOTIFICATION = {"notification_id": "0b7e6a0e-8a63-4a59-9f4e-2a8c2d3d9a11"}
+    WORKFLOW = "/workflow/0b7e6a0e-8a63-4a59-9f4e-2a8c2d3d9a11"
+    BILLING = {"workspace_project_id": "ws-owner-1", "billing_account_id": "ABC"}
+
+    @pytest.fixture
+    def routes(self, api, scheduled, mocker):
+        """name -> callable(user_email or None) -> response, with every
+        service behind the routes replaced."""
+        from research_environment_api.background.enums import BuildType
+        from research_environment_api.modules.billing_management import (
+            services as billing,
+        )
+        from research_environment_api.modules.monitoring_management import (
+            monitoring,
+            services as monitoring_services,
+        )
+        from research_environment_api.modules.sharing_management import (
+            services as sharing,
+        )
+        from research_environment_api.modules.workbench_management import services
+
+        for name in (
+            "add_collaborators_to_workbench",
+            "remove_collaborators_from_workbench",
+            "get_workbench_collaborators",
+            "get_workbench_notifications",
+            "clear_all_notifications",
+        ):
+            mocker.patch.object(services, name, return_value=[])
+        mocker.patch.object(services, "mark_notification_as_viewed", return_value=True)
+        mocker.patch.object(
+            services, "get_collaborator_record_workspace", return_value="ws-owner-1"
+        )
+        mocker.patch.object(monitoring_services, "check_google_quotas", return_value=[])
+        mocker.patch.object(billing, "_billing_account_role_for", return_value="owner")
+        self.delete_bucket = mocker.patch.object(sharing, "delete_shared_bucket")
+        mocker.patch.object(
+            monitoring,
+            "get_workflow",
+            return_value=SimpleNamespace(
+                id=self.WORKFLOW.rsplit("/", 1)[1],
+                invoker_email=OWNER,
+                workbench_id=None,
+                build_type=BuildType.WORKSPACE_CREATION,
+                build_status=None,
+                workspace_id="ws-owner-1",
+                build_error_information=None,
+            ),
+        )
+
+        def named(body, user_email):
+            return {**body, **({"user_email": user_email} if user_email else {})}
+
+        def json_call(method, path, body):
+            return lambda user_email: getattr(api, method)(
+                path, json=named(body, user_email), headers=AUTH
+            )
+
+        def query_call(path, query):
+            return lambda user_email: api.get(
+                path, query_string=named(query, user_email), headers=AUTH
+            )
+
+        collaborators = {**self.WORKBENCH, "collaborators": ["c@example.org"]}
+        return {
+            "add collaborators": json_call(
+                "post", "/workbench/collaborators", collaborators
+            ),
+            "remove collaborators": json_call(
+                "delete", "/workbench/collaborators", collaborators
+            ),
+            "list collaborators": query_call(
+                "/workbench/collaborators", self.WORKBENCH
+            ),
+            "list notifications": query_call(
+                "/workbench/notifications", self.WORKBENCH
+            ),
+            "clear notifications": json_call(
+                "delete", "/workbench/notifications", self.WORKBENCH
+            ),
+            "mark notification viewed": json_call(
+                "post", "/workbench/mark-notification-viewed", self.NOTIFICATION
+            ),
+            "quotas": query_call("/workspace/quotas/ws-owner-1", {}),
+            "billing change": json_call(
+                "post", "/workspace/update_billing", self.BILLING
+            ),
+            "workflow": query_call(self.WORKFLOW, {}),
+            "bucket deletion": json_call(
+                "delete", "/sharing/bucket/delete", {"bucket_name": "b"}
+            ),
+        }
+
+    ROUTE_NAMES = (
+        "add collaborators",
+        "remove collaborators",
+        "list collaborators",
+        "list notifications",
+        "clear notifications",
+        "mark notification viewed",
+        "quotas",
+        "billing change",
+        "workflow",
+        "bucket deletion",
+    )
+
+    def test_every_route_with_the_optional_field_is_listed(self, routes):
+        assert set(routes) == set(self.ROUTE_NAMES)
+
+    @pytest.mark.parametrize("name", ROUTE_NAMES)
+    @pytest.mark.parametrize("value", [None, "", "0", "false", "off", "no"])
+    def test_off_by_default_the_field_stays_optional(
+        self, routes, monkeypatch, name, value
+    ):
+        if value is None:
+            monkeypatch.delenv("ACTING_USER_REQUIRED", raising=False)
+        else:
+            monkeypatch.setenv("ACTING_USER_REQUIRED", value)
+        assert routes[name](None).status_code == 200
+        assert routes[name](OWNER).status_code == 200
+
+    @pytest.mark.parametrize("name", ROUTE_NAMES)
+    @pytest.mark.parametrize("value", ["1", "true", "ON", "yes", "enforce"])
+    def test_on_a_request_without_the_field_is_refused(
+        self, routes, scheduled, monkeypatch, name, value
+    ):
+        monkeypatch.setenv("ACTING_USER_REQUIRED", value)
+        response = routes[name](None)
+        assert response.status_code == 400
+        assert response.get_json() == {
+            "error": "acting_user_required",
+            "message": "The request must name the acting user (user_email).",
+        }
+        scheduled["billing"].assert_not_called()
+        self.delete_bucket.assert_not_called()
+        assert routes[name](OWNER).status_code == 200
+
+    def test_on_the_named_user_is_still_checked(self, routes, monkeypatch):
+        monkeypatch.setenv("ACTING_USER_REQUIRED", "true")
+        assert routes["add collaborators"](OTHER).status_code == 403
+        assert routes["quotas"](OTHER).status_code == 403
+        assert routes["workflow"](OTHER).status_code == 404
 
 
 def test_creation_record_lookup(mock_db_session):
@@ -847,7 +1201,9 @@ class TestMemberConnectsBilling:
         assert self.post(api).status_code == 503
         scheduled["billing"].assert_not_called()
 
-    def test_owner_may_still_change_an_existing_account(self, api, scheduled, member):
+    def test_owner_may_still_change_an_existing_account(
+        self, api, scheduled, member, mock_config
+    ):
         member["billing"] = "billingAccounts/OLD"
         response = api.post(
             "/workspace/update_billing",
@@ -855,6 +1211,61 @@ class TestMemberConnectsBilling:
             headers=AUTH,
         )
         assert response.status_code == 200
+        mock_config.google_cloud_billing_client.get_project_billing_info.assert_not_called()
+
+    def billing_reads(self, mock_config, member, states):
+        """The workspace's billing account as each successive read finds it."""
+        states = list(states)
+        read = mock_config.google_cloud_billing_client.get_project_billing_info
+
+        def next_state(name):
+            state = states.pop(0)
+            if isinstance(state, Exception):
+                raise state
+            return SimpleNamespace(billing_account_name=state)
+
+        read.side_effect = next_state
+        return read
+
+    def test_billing_is_read_again_just_before_the_write(
+        self, api, scheduled, member, mock_config, mocker
+    ):
+        from research_environment_api.modules.billing_management import services
+
+        order = mocker.MagicMock()
+        read = self.billing_reads(mock_config, member, ["", ""])
+        order.attach_mock(read, "billing_read")
+        order.attach_mock(services._billing_account_role_for, "account_role")
+        order.attach_mock(scheduled["billing"], "write")
+        assert self.post(api).status_code == 200
+        assert [c[0] for c in order.mock_calls] == [
+            "billing_read",
+            "account_role",
+            "billing_read",
+            "write",
+        ]
+
+    def test_account_connected_meanwhile_refuses_the_member(
+        self, api, scheduled, member, mock_config
+    ):
+        """The owner connects an account after the member's request was
+        checked and before it is written: the member's request is refused."""
+        self.billing_reads(mock_config, member, ["", "billingAccounts/OWNERS"])
+        response = self.post(api)
+        assert response.status_code == 409
+        assert response.get_json() == {
+            "error": "billing_changed",
+            "message": "The workspace's billing account has just changed; "
+            "refresh and try again.",
+        }
+        scheduled["billing"].assert_not_called()
+
+    def test_failed_second_read_refuses(self, api, scheduled, member, mock_config):
+        self.billing_reads(mock_config, member, ["", RuntimeError("billing down")])
+        response = self.post(api)
+        assert response.status_code == 503
+        assert response.get_json()["error"] == "ownership_check_unavailable"
+        scheduled["billing"].assert_not_called()
 
 
 def test_collaborator_record_lookup(mock_db_session):

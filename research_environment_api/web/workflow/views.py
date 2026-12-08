@@ -4,6 +4,7 @@ from flask import request
 from sqlalchemy.exc import NoResultFound
 
 from research_environment_api.modules.monitoring_management import monitoring
+from research_environment_api.modules.workspace_management import ownership
 from research_environment_api.web.decorators import validate_token
 from research_environment_api.web.workflow import schemas, workflow_bp
 
@@ -36,9 +37,11 @@ def get_workflow(workflow_id: str):
         workflow = monitoring.get_workflow(workflow_id)
     except (ValueError, NoResultFound):
         return WORKFLOW_NOT_FOUND, 404
-    # Optional for compatibility; when given, only the user the workflow was
-    # started for may read it.
-    user_email = request.args.get("user_email")
+    # When given, only the user the workflow was started for may read it;
+    # required when ACTING_USER_REQUIRED is on.
+    user_email = ownership.require_acting_user(
+        request.args.get("user_email"), "Workflow lookup"
+    )
     if user_email and (workflow.invoker_email or "").lower() != user_email.lower():
         return WORKFLOW_NOT_FOUND, 404
     serialized_workflow = schemas.Workflow().dump(workflow)

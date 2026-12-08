@@ -10,27 +10,43 @@ sharing folder, labelled ``type=data-sharing``, with a shared-workspace
 creation record. Workspace creation grants the owner no project-level role
 that exists for every workspace, so the creation record is the second source.
 
+Users are compared by username (``username_of``): the part of the email
+before the "@", lower-cased. The acting user's email, the owner label and the
+creator's email in the creation record are all compared in that form.
+
 WORKSPACE_OWNER_RECORD_MODE:
 - ``log`` (default): the label decides; a creation record that is missing,
   names a different user, or cannot be read is logged as one JSON line with
-  event ``workspace_owner_record_mismatch`` (fields: event, project_id, kind,
-  outcome = missing | different | lookup_failed, mode). No email is logged.
+  event ``workspace_owner_record_mismatch`` (fields: event, project_number,
+  kind, outcome = missing | different | lookup_failed, mode, decision =
+  allowed | refused). The line carries the project NUMBER, and no project id,
+  username or email.
 - ``enforce``: the record must name the user; otherwise the request is
   refused (a failed lookup refuses with ownership_check_unavailable).
+  Stopping a workbench (``require_workspace_owner_to_stop``) is also accepted
+  for the labelled owner of a workspace that has no creation record.
 - Any other value is treated as ``enforce``.
 
 Every route that acts on a project for a user calls one of the ``require_*``
 functions first. The project is read from Resource Manager on each call; a
 lookup failure refuses the request (nothing is cached).
 
+ACTING_USER_REQUIRED (default off): on the routes where the acting user
+(``user_email``) is an optional field, a request without it is refused with
+``acting_user_required`` when the setting is on (``require_acting_user``).
+
 Refusals carry a stable code:
+- 400 ``acting_user_required``: the request does not name the acting user;
 - 404 ``not_found``: the project does not exist, is not active, or is not a
   workspace of the expected kind;
 - 403 ``not_authorized``: the project is a workspace of another user;
+- 409 ``billing_changed``: the workspace's billing account changed while the
+  request was being checked;
 - 503 ``ownership_check_unavailable``: the lookup failed; retry later.
 """
 
 import json
+from dataclasses import dataclass
 from os import environ
 from typing import Optional
 
@@ -73,8 +89,42 @@ class OwnershipCheckUnavailableError(OwnershipError):
     default_message = "The workspace could not be checked; try again later."
 
 
+class ActingUserRequiredError(OwnershipError):
+    code = "acting_user_required"
+    status = 400
+    default_message = "The request must name the acting user (user_email)."
+
+
+class BillingChangedError(OwnershipError):
+    code = "billing_changed"
+    status = 409
+    default_message = (
+        "The workspace's billing account has just changed; refresh and try again."
+    )
+
+
 def username_of(email: str) -> str:
-    return email.split("@")[0]
+    """The form users are compared in: the part of the email before the "@",
+    lower-cased. The owner label holds this form."""
+    return (email or "").split("@")[0].strip().lower()
+
+
+def acting_user_required() -> bool:
+    """ACTING_USER_REQUIRED: unset, empty, 0, false, no and off are off; any
+    other value is on."""
+    value = (environ.get("ACTING_USER_REQUIRED") or "").strip().lower()
+    return value not in ("", "0", "false", "no", "off")
+
+
+def require_acting_user(user_email: Optional[str], route: str) -> Optional[str]:
+    """The acting user of a request on a route where the field is optional.
+    With ACTING_USER_REQUIRED on, a request without one is refused."""
+    if user_email:
+        return user_email
+    if acting_user_required():
+        raise ActingUserRequiredError
+    logger.warning("%s without user_email", route)
+    return None
 
 
 def _folder(folder_id) -> str:
@@ -135,7 +185,8 @@ def _creation_record_state(project_id: str, user_email: str, build_type) -> str:
         return LOOKUP_FAILED
     if not invokers:
         return MISSING
-    if any((invoker or "").lower() == user_email.lower() for invoker in invokers):
+    username = username_of(user_email)
+    if any(username_of(invoker) == username for invoker in invokers):
         return MATCH
     return DIFFERENT
 
@@ -145,7 +196,20 @@ def _record_mode() -> str:
     return "log" if mode == "log" else "enforce"
 
 
-def _require(project_id: str, user_email: str, folder_id, build_type, kind, label=None):
+def _project_number(project) -> Optional[str]:
+    number = str(getattr(project, "name", "") or "").rsplit("/", 1)[-1]
+    return number if number.isdigit() else None
+
+
+def _require(
+    project_id: str,
+    user_email: str,
+    folder_id,
+    build_type,
+    kind,
+    label=None,
+    accept_missing_record=False,
+):
     project = _get_project(project_id)
     if (
         project is None
@@ -156,28 +220,30 @@ def _require(project_id: str, user_email: str, folder_id, build_type, kind, labe
     labels = dict(project.labels)
     if label is not None and labels.get(label[0]) != label[1]:
         raise WorkspaceNotFoundError
-    if not user_email or labels.get(OWNER_LABEL) != username_of(user_email):
+    username = username_of(user_email)
+    if not username or username_of(labels.get(OWNER_LABEL)) != username:
         raise NotWorkspaceOwnerError
     state = _creation_record_state(project_id, user_email, build_type)
     if state == MATCH:
         return project
     mode = _record_mode()
-    logger.warning(
-        json.dumps(
-            {
-                "event": RECORD_EVENT,
-                "project_id": project_id,
-                "kind": kind,
-                "outcome": state,
-                "mode": mode,
-            }
-        )
+    allowed = mode == "log" or (accept_missing_record and state == MISSING)
+    event = {"event": RECORD_EVENT}
+    number = _project_number(project)
+    if number:
+        event["project_number"] = number
+    event.update(
+        kind=kind,
+        outcome=state,
+        mode=mode,
+        decision="allowed" if allowed else "refused",
     )
-    if mode == "enforce":
-        if state == LOOKUP_FAILED:
-            raise OwnershipCheckUnavailableError
-        raise NotWorkspaceOwnerError
-    return project
+    logger.warning(json.dumps(event))
+    if allowed:
+        return project
+    if state == LOOKUP_FAILED:
+        raise OwnershipCheckUnavailableError
+    raise NotWorkspaceOwnerError
 
 
 def require_workspace_owner(project_id: str, user_email: str):
@@ -190,6 +256,24 @@ def require_workspace_owner(project_id: str, user_email: str):
         app.config.workbenches_parent_project_id,
         BuildType.WORKSPACE_CREATION,
         "workspace",
+    )
+
+
+def require_workspace_owner_to_stop(project_id: str, user_email: str):
+    """For stopping a workbench. As ``require_workspace_owner``; with the
+    creation record enforced, the labelled owner of a workspace that has no
+    creation record is accepted too. A record that names a different user
+    refuses, and a failed record lookup refuses with
+    ownership_check_unavailable, as everywhere else."""
+    from research_environment_api.background.enums import BuildType
+
+    return _require(
+        project_id,
+        user_email,
+        app.config.workbenches_parent_project_id,
+        BuildType.WORKSPACE_CREATION,
+        "workspace",
+        accept_missing_record=True,
     )
 
 
@@ -242,7 +326,8 @@ def _is_recorded_collaborator(project_id: str, user_email: str) -> bool:
     return row is not None
 
 
-def _has_billing_account(project_id: str) -> bool:
+def _billing_account_name(project_id: str) -> str:
+    """The billing account the project is connected to ("" for none)."""
     try:
         info = app.config.google_cloud_billing_client.get_project_billing_info(
             name=f"projects/{project_id}"
@@ -250,15 +335,28 @@ def _has_billing_account(project_id: str) -> bool:
     except Exception as error:
         logger.warning("Billing lookup failed: %s", type(error).__name__)
         raise OwnershipCheckUnavailableError
-    return bool(info.billing_account_name)
+    return info.billing_account_name or ""
 
 
-def require_billing_change_allowed(project_id: str, user_email: str):
+@dataclass(frozen=True)
+class BillingChangeAllowed:
+    """The outcome of ``require_billing_change_allowed``. For a member's
+    connect, ``seen_billing_account`` is the billing account the workspace
+    had when the request was checked ("" for none): the state the change was
+    allowed for. None for the owner, who may change any state."""
+
+    project: object
+    seen_billing_account: Optional[str] = None
+
+
+def require_billing_change_allowed(
+    project_id: str, user_email: str
+) -> BillingChangeAllowed:
     """The owner of either kind of workspace may change its billing account.
     A recorded collaborator in a research workspace may connect a billing
     account only while the workspace has none."""
     try:
-        return require_any_workspace_owner(project_id, user_email)
+        return BillingChangeAllowed(require_any_workspace_owner(project_id, user_email))
     except NotWorkspaceOwnerError:
         pass
     project = _get_project(project_id)
@@ -269,11 +367,22 @@ def require_billing_change_allowed(project_id: str, user_email: str):
         or not _is_recorded_collaborator(project_id, user_email)
     ):
         raise NotWorkspaceOwnerError
-    if _has_billing_account(project_id):
+    seen = _billing_account_name(project_id)
+    if seen:
         raise NotWorkspaceOwnerError(
             "Only the workspace owner can change its billing account."
         )
-    return project
+    return BillingChangeAllowed(project, seen_billing_account=seen)
+
+
+def require_billing_unchanged(project_id: str, allowed: BillingChangeAllowed):
+    """Called immediately before the billing write. Reads the workspace's
+    billing account again and refuses with billing_changed unless it is still
+    the one the change was allowed for."""
+    if allowed.seen_billing_account is None:
+        return
+    if _billing_account_name(project_id) != allowed.seen_billing_account:
+        raise BillingChangedError
 
 
 class NotBillingAccountUserError(OwnershipError):

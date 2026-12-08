@@ -1,7 +1,6 @@
 from flask import request
 from collections import defaultdict
 
-from research_environment_api.modules.logger import logger
 from research_environment_api.modules.workspace_management import (
     entities,
     ownership,
@@ -273,11 +272,11 @@ def list_workspace_quotas(workspace_project_id: str):
                 type: array
                 items: dict
     """
-    user_email = request.args.get("user_email")
+    user_email = ownership.require_acting_user(
+        request.args.get("user_email"), "Quota lookup"
+    )
     if user_email:
         ownership.require_workspace_owner(workspace_project_id, user_email)
-    else:
-        logger.warning("Quota lookup without user_email")
     regions = list(constants.AVAILABLE_ZONES.keys())
     workspace_list_quotas_query_entity = monitoring_entities.BaseQuotaMetricsEntity(
         workspace_project_id=workspace_project_id
@@ -331,12 +330,17 @@ def update_workspace_billing_account():
         "workspace_project_id"
     ]
     billing_account_id = update_workspace_billing_account_request["billing_account_id"]
-    user_email = update_workspace_billing_account_request.get("user_email")
+    user_email = ownership.require_acting_user(
+        update_workspace_billing_account_request.get("user_email"), "Billing change"
+    )
     if user_email:
-        ownership.require_billing_change_allowed(workspace_project_id, user_email)
+        allowed = ownership.require_billing_change_allowed(
+            workspace_project_id, user_email
+        )
         ownership.require_billing_account_user(billing_account_id, user_email)
-    else:
-        logger.warning("Billing change without user_email")
+        # Last step before the write: the billing state the change was
+        # allowed for must still be the workspace's state.
+        ownership.require_billing_unchanged(workspace_project_id, allowed)
 
     services.update_workspace_billing_account(workspace_project_id, billing_account_id)
 

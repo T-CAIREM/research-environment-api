@@ -1,7 +1,5 @@
 from flask import request
 
-from research_environment_api.modules.logger import logger
-
 from research_environment_api.modules.workbench_management import entities, services
 from research_environment_api.web.cache import cache
 from research_environment_api.web.decorators import validate_token
@@ -85,7 +83,7 @@ def stop_workbench():
     """
     body = request.get_json()
     workbench_stop_request = schemas.WorkbenchToggleStateRequest().load(body)
-    ownership.require_workspace_owner(
+    ownership.require_workspace_owner_to_stop(
         workbench_stop_request["workspace_project_id"],
         workbench_stop_request["user_email"],
     )
@@ -381,7 +379,9 @@ def mark_notification_viewed():
     """
     body = request.get_json()
     notification_id = body.get("notification_id")
-    user_email = body.get("user_email")
+    user_email = ownership.require_acting_user(
+        body.get("user_email"), "Notification request"
+    )
     if user_email:
         workspace_project_id = services.get_collaborator_record_workspace(
             notification_id
@@ -469,11 +469,10 @@ def renew_rstudio_ssl_certificate():
 
 
 def _require_owner_if_named(user_email, workspace_project_id):
-    """With an acting user, the user must own the workspace."""
-    if user_email:
+    """With an acting user, the user must own the workspace. A request
+    without one is refused when ACTING_USER_REQUIRED is on."""
+    if ownership.require_acting_user(user_email, "Collaborator request"):
         ownership.require_workspace_owner(workspace_project_id, user_email)
-    else:
-        logger.warning("Collaborator request without user_email")
 
 
 def _check_collaborator_change(
