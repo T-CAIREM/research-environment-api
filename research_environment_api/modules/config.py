@@ -74,6 +74,12 @@ class Config:
             "CLOUD_BUILD_SERVICE_ACCOUNT_NAME"
         ]
         self.rstudio_image_url = environ["RSTUDIO_IMAGE_URL"]
+        # Optional image family for RStudio workbenches, as a full
+        # projects/<project>/global/images/family/<family> path. Empty keeps
+        # the pinned RSTUDIO_IMAGE_URL and adds nothing to the builds.
+        self.rstudio_vm_image_family = environ.get(
+            "RSTUDIO_VM_IMAGE_FAMILY", ""
+        ).strip()
         # Jupyter workbenches boot from the newest image in this family rather
         # than the pinned image name. Set to "" to fall back to the pinned
         # var.vm_image in the workbench terraform root.

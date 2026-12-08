@@ -48,6 +48,7 @@ def mock_config(mocker):
     config_mock.project_id = "test-project-id"
     config_mock.organization_id = "test-org-id"
     config_mock.rstudio_image_url = "test-image-url"
+    config_mock.rstudio_vm_image_family = ""
     config_mock.organization_domain = "healthdatanexus.ai"
     # Substitution values must be real strings: they are assigned into the
     # cloudbuild proto's map<string, string>.

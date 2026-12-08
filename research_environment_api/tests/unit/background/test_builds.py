@@ -733,3 +733,82 @@ class TestBuilds:
         subs = build.substitutions
         assert subs["_OBJECT_PREFIX"] == "active-projects/my-draft"
         assert subs["_WRITABLE"] == "true"
+
+
+class TestRStudioImageFamily:
+    """RSTUDIO_VM_IMAGE_FAMILY reaches the RStudio terraform steps only when
+    set; unset, the builds are unchanged."""
+
+    FAMILY = "projects/image-project/global/images/family/rstudio"
+    ENV = "TF_VAR_vm_image_family=${_RSTUDIO_VM_IMAGE_FAMILY}"
+    STEPS = {
+        "rstudio_workbench_creation_terraform_plan",
+        "rstudio_workbench_update_terraform_apply",
+    }
+
+    @pytest.fixture
+    def rstudio_config_setup(self, mock_config):
+        mock_config.cloud_build_service_account_name = "projects/p/serviceAccounts/sa"
+        mock_config.github_ssh_key_ksm_id = "projects/p/secrets/s/versions/1"
+        mock_config.terraform_repo_name = "tf-repo"
+        mock_config.terraform_branch_name = "main"
+        mock_config.rstudio_certificate_secret_id = "secret-id"
+        mock_config.rstudio_image_url = "gcr.io/img"
+        mock_config.rstudio_startup_script = "gs://script"
+        mock_config.network_name = "default"
+        mock_config.rstudio_dns_project = "dns-proj"
+        mock_config.rstudio_dns_zone = "dns-zone"
+        mock_config.rstudio_domain_name = "example.com"
+        payload = MagicMock()
+        payload.payload.data.decode.return_value = json.dumps(
+            {"tls_key": "k", "tls_crt": "c", "expiration_date": "2025-01-01"}
+        )
+        mock_config.google_secret_manager_client.access_secret_version.return_value = (
+            payload
+        )
+        return mock_config
+
+    def _builds(self):
+        create = builds.create_rstudio_workbench_build(
+            workspace_project_id="proj-1",
+            workspace_numeric_id="12345",
+            region=COMMON_EXPECTED_VALUES["region"],
+            zone="us-central1-a",
+            machine_type=COMMON_EXPECTED_VALUES["machine_type"],
+            disk_size=100,
+            instance_name="rs-1",
+            service_account_name="sa-1",
+            gpu_accelerator_type=None,
+            dataset_identifier="ds-1",
+            user_email="user@test.com",
+            bucket_name="b-1",
+            sharing_bucket_permission_dict={},
+            user_permissions_list=[],
+            associated_event=None,
+        )
+        update = TestBuilds._update_rstudio_build(TestBuilds())
+        return create, update
+
+    def _env_by_step(self, build):
+        return {step.id: list(step.env) for step in build.steps}
+
+    def test_unset_changes_nothing(self, rstudio_config_setup):
+        rstudio_config_setup.rstudio_vm_image_family = ""
+        for build in self._builds():
+            assert "_RSTUDIO_VM_IMAGE_FAMILY" not in build.substitutions
+            for env in self._env_by_step(build).values():
+                assert self.ENV not in env
+
+    def test_set_reaches_the_terraform_steps(self, rstudio_config_setup):
+        rstudio_config_setup.rstudio_vm_image_family = self.FAMILY
+        create, update = self._builds()
+        for build in (create, update):
+            assert build.substitutions["_RSTUDIO_VM_IMAGE_FAMILY"] == self.FAMILY
+            env_by_step = self._env_by_step(build)
+            with_family = {s for s, env in env_by_step.items() if self.ENV in env}
+            assert with_family and with_family <= self.STEPS
+        # The shared step templates are not modified.
+        from research_environment_api.background import build_templates
+
+        for step in build_templates.CREATE_RSTUDIO_WORKBENCH_STEPS:
+            assert self.ENV not in step.get("env", [])

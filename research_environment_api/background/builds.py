@@ -67,6 +67,30 @@ def _rstudio_base_build() -> cloudbuild_v1.Build:
     return cloud_build
 
 
+RSTUDIO_IMAGE_FAMILY_STEPS = (
+    "rstudio_workbench_creation_terraform_plan",
+    "rstudio_workbench_update_terraform_apply",
+)
+RSTUDIO_IMAGE_FAMILY_ENV = "TF_VAR_vm_image_family=${_RSTUDIO_VM_IMAGE_FAMILY}"
+
+
+def _rstudio_steps_and_family(steps: list, substitutions: dict) -> list:
+    """With RSTUDIO_VM_IMAGE_FAMILY set, the RStudio terraform steps also get
+    TF_VAR_vm_image_family; unset, the steps are returned unchanged."""
+    family = app.config.rstudio_vm_image_family
+    if not family:
+        return steps
+    substitutions["_RSTUDIO_VM_IMAGE_FAMILY"] = family
+    return [
+        (
+            {**step, "env": [*step["env"], RSTUDIO_IMAGE_FAMILY_ENV]}
+            if step.get("id") in RSTUDIO_IMAGE_FAMILY_STEPS
+            else step
+        )
+        for step in steps
+    ]
+
+
 def create_jupyter_workbench_build(
     workspace_project_id: str,
     region: Region,
@@ -448,8 +472,7 @@ def create_rstudio_workbench_build(
         secret_resource_name=app.config.rstudio_certificate_secret_id
     )
     cloud_build = _rstudio_base_build()
-    cloud_build.steps = build_templates.CREATE_RSTUDIO_WORKBENCH_STEPS
-    cloud_build.substitutions = {
+    substitutions = {
         **_state_bucket_substitutions("rstudio"),
         "_PROJECT_ID": workspace_project_id,
         "_REGION": region.value,
@@ -483,6 +506,10 @@ def create_rstudio_workbench_build(
         "_OBJECT_PREFIX": object_prefix,
         "_WRITABLE": "true" if writable else "false",
     }
+    cloud_build.steps = _rstudio_steps_and_family(
+        build_templates.CREATE_RSTUDIO_WORKBENCH_STEPS, substitutions
+    )
+    cloud_build.substitutions = substitutions
 
     return cloud_build
 
@@ -510,8 +537,7 @@ def update_rstudio_workbench_build(
         secret_resource_name=app.config.rstudio_certificate_secret_id
     )
     cloud_build = _rstudio_base_build()
-    cloud_build.steps = build_templates.UPDATE_RSTUDIO_WORKBENCH_STEPS
-    cloud_build.substitutions = {
+    substitutions = {
         **_state_bucket_substitutions("rstudio"),
         "_PROJECT_ID": workspace_project_id,
         "_REGION": region.value,
@@ -544,6 +570,10 @@ def update_rstudio_workbench_build(
         "_OBJECT_PREFIX": object_prefix,
         "_WRITABLE": "true" if writable else "false",
     }
+    cloud_build.steps = _rstudio_steps_and_family(
+        build_templates.UPDATE_RSTUDIO_WORKBENCH_STEPS, substitutions
+    )
+    cloud_build.substitutions = substitutions
 
     return cloud_build
 
