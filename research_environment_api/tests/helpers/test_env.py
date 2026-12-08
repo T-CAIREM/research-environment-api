@@ -63,7 +63,8 @@ def test_env_vars(*, database_url: str) -> Dict[str, str]:
         # Credentials path (actual reading is patched out in integration conftest)
         "SERVICE_ACCOUNT_CREDENTIALS_PATH": "/dev/null",
         # Celery config required by Config initialization
-        "CELERY_BROKER_URL": "memory://",
+        # Config builds a Redis client from this URL; no connection is made.
+        "CELERY_BROKER_URL": "redis://localhost:6379/0",
         "CELERY_RESULT_BACKEND": "cache+memory://",
         # Flask Caching
         "CACHE_TYPE": "SimpleCache",
