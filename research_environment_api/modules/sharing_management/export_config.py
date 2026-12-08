@@ -1,8 +1,9 @@
 """Configuration of model-file export, read from the environment on each use so
 values can change with a config roll and tests can set them per case.
 
-Every variable is optional; with none set the feature is off
-(MODEL_EXPORT_BUCKET is empty) and the other values take the defaults below.
+Every variable is optional; with none set the feature is off. Export runs
+only when MODEL_EXPORT_BUCKET is set AND the caller allow-list is enforced
+(API_CALLER_ALLOWLIST_MODE=enforce with API_ALLOWED_CALLERS non-empty).
 """
 
 from dataclasses import dataclass
@@ -46,10 +47,30 @@ class ExportConfig:
     user_limit_count: int
     user_limit_window_seconds: int
     content_scan_bytes: int
+    caller_check_enforced: bool = False
 
     @property
     def enabled(self) -> bool:
-        return bool(self.bucket)
+        """Export runs only with an export bucket AND the caller allow-list in
+        enforce mode with at least one caller listed."""
+        return bool(self.bucket) and self.caller_check_enforced
+
+    @property
+    def disabled_reason(self) -> str:
+        if not self.bucket:
+            return "no export bucket configured"
+        if not self.caller_check_enforced:
+            return "caller allow-list is not enforced"
+        return ""
+
+
+def caller_check_enforced() -> bool:
+    """Same variables as the token check (web/decorators.py)."""
+    mode = (environ.get("API_CALLER_ALLOWLIST_MODE") or "").strip().lower()
+    callers = [
+        c for c in (environ.get("API_ALLOWED_CALLERS") or "").split(",") if c.strip()
+    ]
+    return mode == "enforce" and bool(callers)
 
 
 def load() -> ExportConfig:
@@ -80,4 +101,5 @@ def load() -> ExportConfig:
         content_scan_bytes=_int(
             "MODEL_EXPORT_CONTENT_SCAN_BYTES", DEFAULT_CONTENT_SCAN_BYTES
         ),
+        caller_check_enforced=caller_check_enforced(),
     )

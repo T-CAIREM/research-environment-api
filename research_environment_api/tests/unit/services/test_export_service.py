@@ -125,6 +125,8 @@ def env(mocker, mock_config, bucket, copies, monkeypatch):
         side_effect=lambda b, email: email in {RW_SHAREE, LEGACY_RW_SHAREE, RO_SHAREE},
     )
     monkeypatch.setenv("MODEL_EXPORT_BUCKET", EXPORT_BUCKET)
+    monkeypatch.setenv("API_CALLER_ALLOWLIST_MODE", "enforce")
+    monkeypatch.setenv("API_ALLOWED_CALLERS", "portal@example.org")
     for name in (
         "MODEL_EXPORT_ALLOWED_EXTENSIONS",
         "MODEL_EXPORT_MAX_BYTES",
@@ -302,6 +304,24 @@ class TestRefused:
         monkeypatch.setenv("MODEL_EXPORT_BUCKET", "")
         refused(request(), "export_unavailable")
 
+    @pytest.mark.parametrize(
+        "mode, callers",
+        [("off", "portal@example.org"), ("log", "portal@example.org"), ("enforce", "")],
+    )
+    def test_export_needs_the_enforced_caller_allow_list(
+        self, env, bucket, records, monkeypatch, mode, callers
+    ):
+        add(bucket, "models/model.safetensors", safetensors_bytes())
+        monkeypatch.setenv("API_CALLER_ALLOWLIST_MODE", mode)
+        monkeypatch.setenv("API_ALLOWED_CALLERS", callers)
+        refused(request(), "export_unavailable")
+        assert records.stored[-1].detail == "caller allow-list is not enforced"
+        assert export.export_settings()["enabled"] is False
+        assert export.quick_exportability("m.safetensors", 10) == (
+            False,
+            "export_unavailable",
+        )
+
     def test_quota(self, env, bucket, records, mocker):
         add(bucket, "models/model.safetensors", safetensors_bytes())
         export._reserve.side_effect = exceptions.QuotaExceededError(
@@ -381,6 +401,8 @@ class TestRecordsAndSettings:
 
     def test_settings(self, monkeypatch):
         monkeypatch.setenv("MODEL_EXPORT_BUCKET", "x")
+        monkeypatch.setenv("API_CALLER_ALLOWLIST_MODE", "enforce")
+        monkeypatch.setenv("API_ALLOWED_CALLERS", "portal@example.org")
         monkeypatch.setenv("MODEL_EXPORT_ALLOWED_EXTENSIONS", ".onnx,PT,.unknown")
         monkeypatch.setenv("MODEL_EXPORT_MAX_BYTES", "1000")
         monkeypatch.setenv("MODEL_EXPORT_LINK_EXPIRY_SECONDS", "60")

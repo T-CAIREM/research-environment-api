@@ -325,7 +325,7 @@ def export_object(request: entities.ExportSharedBucketObject) -> dict:
     )
     try:
         if not cfg.enabled:
-            raise ExportUnavailableError(detail="no export bucket configured")
+            raise ExportUnavailableError(detail=cfg.disabled_reason)
 
         storage_client = app.config.google_cloud_storage_client
         try:
