@@ -66,6 +66,7 @@ class FakeApi:
             credentials=credentials or AnonymousCredentials(),
         )
         self.buckets: dict = {}
+        self.policies: dict = {}
         self.objects: dict = {}
         self.gets: list = []
         self.posts: list = []
@@ -79,8 +80,15 @@ class FakeApi:
 
     # -- contents ----------------------------------------------------------
 
-    def add_bucket(self, name, **fields):
+    def add_bucket(self, name, bindings=(), **fields):
         self.buckets[name] = {"kind": "storage#bucket", "name": name, **fields}
+        self.policies[name] = {
+            "kind": "storage#policy",
+            "resourceId": f"projects/_/buckets/{name}",
+            "version": 3,
+            "etag": "CAE=",
+            "bindings": [dict(binding) for binding in bindings],
+        }
 
     def add_object(
         self,
@@ -120,6 +128,9 @@ class FakeApi:
 
     def _get(self, path, query_params=None, **kwargs):
         self.gets.append((path, dict(query_params or {})))
+        if path.endswith("/iam"):
+            bucket_name, _ = self._parts(path[: -len("/iam")])
+            return self.policies[bucket_name]
         bucket_name, object_name = self._parts(path)
         if object_name is None:
             resource = self.buckets.get(bucket_name)
@@ -290,6 +301,98 @@ class TestRealBlobContract:
         without a read has neither."""
         blob = api.client.bucket(SOURCE_BUCKET).blob(OBJECT_NAME)
         assert blob.size is None and blob.generation is None
+
+
+class TestRealBucketReads:
+    """What the request path reads off the bucket before the check."""
+
+    def test_the_bucket_and_object_reads_work_on_real_objects(self, api):
+        api.buckets[SOURCE_BUCKET]["labels"] = {"shared-bucket-owner": "someone"}
+        bucket = api.client.get_bucket(SOURCE_BUCKET)
+
+        assert bucket.name == SOURCE_BUCKET
+        assert bucket.labels == {"shared-bucket-owner": "someone"}
+        assert bucket.project_number == 123456789012
+        assert export._project_number(bucket) == "123456789012"
+
+        blob = bucket.get_blob(OBJECT_NAME)
+        assert blob.generation == GENERATION
+        assert blob.size == SIZE
+        assert blob.crc32c == CRC32C
+        assert blob.md5_hash == MD5
+        assert blob.content_type == "application/octet-stream"
+        assert blob.content_encoding is None
+
+    def test_a_missing_bucket_and_a_missing_object(self, api):
+        with pytest.raises(google_exceptions.NotFound):
+            api.client.get_bucket("no-such-bucket")
+        assert api.client.get_bucket(SOURCE_BUCKET).get_blob("no/such/object") is None
+
+    def test_the_bindings_read_works_on_a_real_policy(self, api):
+        from research_environment_api.modules.sharing_management import access
+
+        api.add_bucket(
+            "bindings-bucket",
+            projectNumber="123456789012",
+            bindings=[
+                {"role": "roles/storage.objectViewer", "members": ["user:a@x.org"]},
+                {"role": "roles/storage.objectAdmin", "members": ["user:b@x.org"]},
+            ],
+        )
+        bucket = api.client.get_bucket("bindings-bucket")
+
+        bindings = access.bucket_bindings(bucket)
+
+        assert [binding["role"] for binding in bindings] == [
+            "roles/storage.objectViewer",
+            "roles/storage.objectAdmin",
+        ]
+        assert bindings[0]["members"] == {"user:a@x.org"}
+        # The version-3 policy is asked for, as conditions must be visible.
+        assert api.gets[-1][1]["optionsRequestedPolicyVersion"] == 3
+
+
+class TestRealRangeRead:
+    """The validator reads the checked generation through a real Blob."""
+
+    @pytest.fixture
+    def downloads(self, api, mocker):
+        calls = []
+
+        def do_download(self, transport, file_obj, download_url, headers, *args, **kw):
+            calls.append((download_url, headers, args, kw))
+            file_obj.write(b"x" * 11)
+
+        mocker.patch.object(storage.Blob, "_do_download", do_download)
+        return calls
+
+    def test_the_range_read_pins_the_generation(self, api, downloads):
+        blob = api.client.bucket(SOURCE_BUCKET).get_blob(OBJECT_NAME)
+
+        data = export._read_range_for(blob, GENERATION)(0, 10)
+
+        assert data == b"x" * 11
+        (download_url, _headers, args, kwargs) = downloads[0]
+        assert f"ifGenerationMatch={GENERATION}" in download_url
+        assert "alt=media" in download_url
+        # (start, end, raw_download) as the library passes them on; the byte
+        # range becomes a Range header inside the download itself.
+        assert args == (0, 10, True)
+        assert kwargs["checksum"] is None
+
+    def test_a_generation_that_changed_is_not_found(self, api, mocker):
+        def do_download(self, *args, **kwargs):
+            raise google_exceptions.PreconditionFailed("generation")
+
+        mocker.patch.object(storage.Blob, "_do_download", do_download)
+        blob = api.client.bucket(SOURCE_BUCKET).get_blob(OBJECT_NAME)
+
+        from research_environment_api.modules.sharing_management.exceptions import (
+            NotFoundError,
+        )
+
+        with pytest.raises(NotFoundError):
+            export._read_range_for(blob, GENERATION)(0, 10)
 
 
 # --------------------------------------------------------------------------
