@@ -641,6 +641,19 @@ def test_owner_in_any_case(shared_bucket, mocker, email):
     assert role == access.BucketRole.OWNER
 
 
+def test_a_bare_username_is_not_the_owner(shared_bucket, mocker):
+    """ "owner" is the form the bucket's owner label holds; a request naming
+    its user that way names nobody and holds no binding."""
+    from research_environment_api.modules.sharing_management import access
+
+    mocker.patch.object(access, "has_active_share", return_value=False)
+    assert access.granted_roles(shared_bucket.bucket.bindings, "owner") == set()
+    assert (
+        access.user_role(shared_bucket.bucket, shared_bucket.bucket.bindings, "owner")
+        is None
+    )
+
+
 def test_same_username_in_another_domain_is_not_the_owner(shared_bucket, mocker):
     from research_environment_api.modules.sharing_management import access
 

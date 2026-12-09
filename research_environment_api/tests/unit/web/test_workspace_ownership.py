@@ -994,6 +994,30 @@ class TestUsernameComparison:
         with pytest.raises(ownership.NotWorkspaceOwnerError):
             ownership.require_workspace_owner("ws-owner-1", "owner@other.example")
 
+    @pytest.mark.parametrize("mode", ["log", "enforce"])
+    def test_a_bare_username_owns_nothing(
+        self, projects, mocker, mock_db_session, monkeypatch, mode
+    ):
+        """The acting user is named by address. "owner" is the form the owner
+        label holds, and the creation record reduces to it as well, so a
+        request naming it would otherwise pass both factors."""
+        monkeypatch.setenv("WORKSPACE_OWNER_RECORD_MODE", mode)
+        mocker.patch.object(ownership, "_creation_record_state", RECORD_LOOKUP)
+        mock_db_session.query.return_value.filter.return_value = [
+            ("owner@example.org",)
+        ]
+        with pytest.raises(ownership.NotWorkspaceOwnerError):
+            ownership.require_workspace_owner("ws-owner-1", "owner")
+        with pytest.raises(ownership.NotWorkspaceOwnerError):
+            ownership.require_shared_workspace_owner("share-owner-1", "owner")
+
+    def test_a_bare_username_is_not_a_recorded_collaborator(self, mock_db_session):
+        mock_db_session.query.return_value.filter.return_value.all.return_value = [
+            ("owner@example.org",)
+        ]
+        assert COLLABORATOR_LOOKUP("ws-owner-1", "owner@example.org") is True
+        assert COLLABORATOR_LOOKUP("ws-owner-1", "owner") is False
+
     def test_empty_username_owns_nothing(self, projects):
         projects["ws-owner-1"].labels.pop("cloud_identity_username")
         for email in ("@example.org", "", None):

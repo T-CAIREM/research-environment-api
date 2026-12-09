@@ -18,6 +18,10 @@ So a username label matches only an address in the organisation's domain;
 two addresses match when they are the same address (case aside); and an
 address in another domain never matches a username label, even with the same
 part before "@".
+
+A request says who is acting by giving an address, never a label: labels are
+the stored side of the comparison (``acting_identity_key``). A request that
+names its acting user as a bare username names nobody.
 """
 
 from os import environ
@@ -46,6 +50,15 @@ def identity_key(value) -> str:
     if domain == organization_domain():
         return local
     return text
+
+
+def acting_identity_key(value) -> str:
+    """The comparison form of the user a request claims to act as ("" for
+    none). As ``identity_key``, except that a value with no "@" names nobody:
+    requests name their acting user by address, and a bare username would
+    otherwise match the owner label it was taken from."""
+    text = str(value or "").strip().lower()
+    return identity_key(text) if "@" in text else ""
 
 
 def same_identity(a, b) -> bool:

@@ -14,7 +14,10 @@ Users are compared with ``identities.same_identity``: an address in the
 organisation's domain by its username (the part before "@", stripped,
 lower-cased), any other address as the whole address, a label as a
 username. This applies to the acting user, the owner label, the creation
-record and the collaborator record alike.
+record and the collaborator record alike. The acting user must be given as an
+address (``identities.acting_identity_key``): a request that names it as a
+bare username owns nothing, since a label would match the address it was made
+from.
 
 WORKSPACE_OWNER_RECORD_MODE:
 - ``log`` (default): the label decides; a creation record that is missing,
@@ -56,7 +59,11 @@ from typing import Optional
 from google.api_core import exceptions as google_exceptions
 
 from research_environment_api.modules.app import app
-from research_environment_api.modules.identities import identity_key, same_identity
+from research_environment_api.modules.identities import (
+    acting_identity_key,
+    identity_key,
+    same_identity,
+)
 from research_environment_api.modules.logger import logger
 
 OWNER_LABEL = "cloud_identity_username"
@@ -240,7 +247,7 @@ def _require(
     labels = dict(project.labels)
     if label is not None and labels.get(label[0]) != label[1]:
         raise WorkspaceNotFoundError
-    if not identity_key(user_email) or not same_identity(
+    if not acting_identity_key(user_email) or not same_identity(
         labels.get(OWNER_LABEL), user_email
     ):
         raise NotWorkspaceOwnerError
@@ -330,6 +337,8 @@ def _is_recorded_collaborator(project_id: str, user_email: str) -> bool:
         WorkbenchCollaboratorData,
     )
 
+    if not acting_identity_key(user_email):
+        return False
     try:
         with app.database_session() as session:
             emails = [

@@ -21,7 +21,8 @@ A write role without an active share gives no access.
 Share rows whose sharer is also the sharee are ignored everywhere.
 
 Users are compared with ``identities.same_identity`` (the owner label, IAM
-binding members and share rows alike).
+binding members and share rows alike). The user a request names must be an
+address: a bare username holds no role (``identities.acting_identity_key``).
 
 A failure to read the bucket's project (other than "not found" or "no
 permission", which mean "not a shared bucket") or the share table refuses
@@ -41,6 +42,7 @@ from google.api_core import exceptions as google_exceptions
 
 from research_environment_api.modules.app import app
 from research_environment_api.modules.identities import (
+    acting_identity_key,
     iam_member_identity,
     identity_key,
     same_identity,
@@ -96,7 +98,11 @@ def _binding_members(binding) -> Iterable[str]:
 
 
 def granted_roles(bindings: Iterable, email: str) -> set[str]:
-    """The platform user roles ``email`` holds directly in ``bindings``."""
+    """The platform user roles ``email`` holds directly in ``bindings``. The
+    user is the one the request names, so it must be an address: a bare
+    username holds nothing (identities.acting_identity_key)."""
+    if not acting_identity_key(email):
+        return set()
     return {
         _binding_role(binding)
         for binding in bindings
