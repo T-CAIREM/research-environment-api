@@ -18,6 +18,7 @@ times out. Each is reproduced small, by the cause the checks name.
 import json
 import pathlib
 import struct
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy.orm import Session
@@ -432,3 +433,52 @@ def test_every_refusal_reason_maps_to_a_finding():
 def test_a_refusal_without_a_reason_still_has_a_finding(error, finding):
     error.extra.pop("reason", None)
     assert export_findings.finding_for(error)[0] == finding
+
+
+def _refused_row(reason, **columns):
+    from research_environment_api.modules.sharing_management.export_validators import (
+        ContentCheck,
+    )
+
+    return SimpleNamespace(
+        check_finding=None,
+        content_check=ContentCheck.REFUSED,
+        reason=reason,
+        check_mode="enforce",
+        check_detail=None,
+        format="pytorch",
+        **columns,
+    )
+
+
+class TestRefusalsAreNotGuessed:
+    """A refused record's ``reason`` holds the refusal's code, never one of
+    REFUSAL_REASONS, so nothing on it says which finding it was."""
+
+    def test_a_content_refusal_shows_a_neutral_finding(self):
+        view = export_findings.check_view(_refused_row("content_refused"))
+        assert view["finding"] == export_findings.REFUSED_NOT_RECORDED
+        assert (
+            view["message"]
+            == export_findings.MESSAGES[export_findings.REFUSED_NOT_RECORDED]
+        )
+        # Not guessed as a finding about the file's content.
+        assert view["finding"] != export_findings.LOOKS_LIKE_DATA
+
+    def test_the_records_own_finding_still_wins(self):
+        row = _refused_row("content_refused")
+        row.check_finding = export_findings.ROWS_OF_TEXT
+        assert export_findings.check_view(row)["finding"] == (
+            export_findings.ROWS_OF_TEXT
+        )
+
+    def test_a_fine_grained_reason_is_still_mapped(self):
+        """Kept for a record whose reason does hold a REFUSAL_REASONS value."""
+        view = export_findings.check_view(_refused_row("rows_of_text"))
+        assert view["finding"] == export_findings.ROWS_OF_TEXT
+
+    def test_the_neutral_code_is_in_the_closed_list(self):
+        assert export_findings.REFUSED_NOT_RECORDED in export_findings.MESSAGES
+        assert export_findings.REFUSED_NOT_RECORDED not in set(
+            export_findings._BY_REASON.values()
+        )
