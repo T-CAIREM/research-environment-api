@@ -777,7 +777,9 @@ def export_object(request: entities.ExportSharedBucketObject) -> dict:
         storage_client = app.config.google_cloud_storage_client
         try:
             bucket = storage_client.get_bucket(request.bucket_name)
-        except google_exceptions.NotFound:
+        # A bucket this service cannot read is not one of its shared buckets,
+        # and the answer must not say whether the name exists.
+        except (google_exceptions.NotFound, google_exceptions.Forbidden):
             raise NotFoundError("The bucket does not exist.")
         if not access.is_platform_shared_bucket(bucket):
             raise NotASharedBucketError(

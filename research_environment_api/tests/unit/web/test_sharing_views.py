@@ -615,6 +615,20 @@ def test_storage_failure_is_503(api, shared_bucket, error):
     assert response.get_json()["error"] == "dependency_unavailable"
 
 
+@pytest.mark.parametrize("error", ["Forbidden", "PermissionDenied"])
+def test_unreadable_bucket_is_not_found(api, shared_bucket, error):
+    """A bucket the service has no access to is not one of its shared buckets:
+    answered like a bucket that does not exist, not a 500."""
+    from google.api_core import exceptions as google_exceptions
+
+    shared_bucket.storage.get_bucket.side_effect = getattr(google_exceptions, error)(
+        "denied"
+    )
+    response = api.get(CONTENT, headers=AUTH)
+    assert response.status_code == 404
+    assert response.get_json()["error"] == "not_found"
+
+
 def test_database_error_in_a_service_is_503(api, mocker, services_module):
     from sqlalchemy.exc import OperationalError
 

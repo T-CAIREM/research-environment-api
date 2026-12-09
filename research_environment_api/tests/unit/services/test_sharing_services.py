@@ -315,6 +315,17 @@ class TestListing:
             )
 
 
+@pytest.mark.parametrize("error", ["NotFound", "Forbidden", "PermissionDenied"])
+def test_bucket_lookup_refuses_as_not_found(storage, error):
+    """A bucket that does not exist and one this service cannot read get the
+    same answer: it must not say whether the name exists."""
+    storage.get_bucket.side_effect = getattr(google_exceptions, error)("x")
+    with pytest.raises(exceptions.NotFoundError) as refusal:
+        services._get_bucket_or_not_found("b")
+    assert refusal.value.message == "The bucket does not exist."
+    assert (refusal.value.code, refusal.value.status) == ("not_found", 404)
+
+
 class TestWrites:
     @pytest.mark.parametrize("email", [OWNER, RW_SHAREE, LEGACY_RW_SHAREE])
     def test_writers_can_upload_create_and_delete(self, env, bucket, email, mocker):

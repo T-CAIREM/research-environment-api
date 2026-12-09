@@ -45,7 +45,10 @@ def _get_bucket_or_not_found(bucket_name: str) -> GCPBucket:
     storage_client = app.config.google_cloud_storage_client
     try:
         return storage_client.get_bucket(bucket_name)
-    except google_exceptions.NotFound:
+    # A bucket this service cannot read is not one of its shared buckets, and
+    # the answer must not say whether the name exists: refused as not found.
+    # Forbidden covers PermissionDenied, which subclasses it.
+    except (google_exceptions.NotFound, google_exceptions.Forbidden):
         raise NotFoundError("The bucket does not exist.")
 
 
