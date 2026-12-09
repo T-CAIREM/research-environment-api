@@ -436,6 +436,7 @@ class TestRecordsAndSettings:
         monkeypatch.setenv("API_ALLOWED_CALLERS", "portal@example.org")
         monkeypatch.setenv("MODEL_EXPORT_ALLOWED_EXTENSIONS", ".onnx,PT,.unknown")
         monkeypatch.setenv("MODEL_EXPORT_RELEASE_MODE", "auto")
+        monkeypatch.setenv("MODEL_EXPORT_CONTENT_CHECKS", "enforce")
         monkeypatch.setenv("MODEL_EXPORT_MAX_BYTES", "1000")
         monkeypatch.setenv("MODEL_EXPORT_LINK_EXPIRY_SECONDS", "60")
         assert export.export_settings() == {
@@ -617,6 +618,18 @@ class TestConfiguration:
         assert error.extra["detail"].startswith(
             "configuration: MODEL_EXPORT_MAX_BYTES must be 1 or more"
         )
+
+    @pytest.mark.parametrize("checks", ["advisory", "off"])
+    def test_checks_that_do_not_refuse_need_the_hold(
+        self, env, bucket, records, monkeypatch, checks
+    ):
+        """The env fixture holds nothing for release; without the enforced
+        checks nobody would judge the file, so export is off."""
+        add(bucket, "models/model.safetensors", safetensors_bytes())
+        monkeypatch.setenv("MODEL_EXPORT_CONTENT_CHECKS", checks)
+        error = refused_unrecorded(request(), records)
+        assert "MODEL_EXPORT_CONTENT_CHECKS" in error.extra["detail"]
+        assert export.export_settings()["enabled"] is False
 
     def test_listing_and_settings_report_export_off(self, env, monkeypatch):
         monkeypatch.setenv("MODEL_EXPORT_VALIDATOR_TIMEOUT_SECONDS", "0")

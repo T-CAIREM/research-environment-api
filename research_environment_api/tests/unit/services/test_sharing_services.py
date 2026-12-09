@@ -263,6 +263,7 @@ class TestListing:
         monkeypatch.setenv("API_CALLER_ALLOWLIST_MODE", "enforce")
         monkeypatch.setenv("API_ALLOWED_CALLERS", "portal@example.org")
         monkeypatch.setenv("MODEL_EXPORT_RELEASE_MODE", "auto")
+        monkeypatch.setenv("MODEL_EXPORT_CONTENT_CHECKS", "enforce")
         monkeypatch.setenv("MODEL_EXPORT_MAX_BYTES", "100")
         env.list_blobs.return_value = _Listing(
             [

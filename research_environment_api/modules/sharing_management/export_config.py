@@ -9,7 +9,11 @@ Numeric values are whole numbers. Sizes, durations and counts must be 1 or
 more. The limits that document 0 as "no limit" or "no wait" (ZERO_ALLOWED)
 accept 0. Anything else, and any malformed list entry, raises
 ConfigurationError when the configuration is loaded; export.py answers
-export_unavailable while it does.
+export_unavailable while it does. One pair of settings is refused the same
+way although each value is valid on its own: content checks that do not
+refuse (MODEL_EXPORT_CONTENT_CHECKS=advisory or off) with exports not held
+for review (MODEL_EXPORT_RELEASE_MODE=auto) would leave nothing judging what
+a file holds.
 """
 
 import re
@@ -296,15 +300,20 @@ def load() -> ExportConfig:
     cfg = _load()
     for read in READ_WHERE_USED.values():
         read()
+    if not cfg.content_checks_enforced and not cfg.holds_for_release:
+        # Nothing would judge what a file holds: not the system, since its
+        # findings decide nothing, and not a person, since no export waits
+        # for one. The two settings are each valid; together they are not.
+        raise ConfigurationError(
+            f"MODEL_EXPORT_CONTENT_CHECKS={cfg.content_checks} needs "
+            f"MODEL_EXPORT_RELEASE_MODE={ReleaseMode.HOLD_ALL.value}: with the "
+            f"content checks not enforced and exports not held for release, "
+            f"nothing judges what a file holds"
+        )
     if cfg.enabled and cfg.holds_for_release and not cfg.staff:
         _warn_once(
             "Model export holds every export for release and MODEL_EXPORT_STAFF "
             "is empty: nobody can release them."
-        )
-    if cfg.enabled and not cfg.content_checks_enforced and not cfg.holds_for_release:
-        _warn_once(
-            f"Model export content checks are {cfg.content_checks} and exports are "
-            "not held for release: nothing judges what a file holds."
         )
     return cfg
 
@@ -433,7 +442,9 @@ def content_checks() -> str:
     does. ``advisory`` (unset or empty means this) runs the checks and keeps
     their outcome on the record for the reviewer, refusing nothing;
     ``enforce`` refuses the request on a finding; ``off`` runs no content
-    check. Any other value is a ConfigurationError (export off)."""
+    check. Any other value is a ConfigurationError (export off), as is
+    ``advisory`` or ``off`` with MODEL_EXPORT_RELEASE_MODE=auto (see
+    ``load``): nothing would then judge what a file holds."""
     raw = (environ.get("MODEL_EXPORT_CONTENT_CHECKS") or "").strip().lower()
     if not raw:
         return DEFAULT_CONTENT_CHECKS
@@ -448,8 +459,9 @@ def content_checks() -> str:
 def release_mode() -> str:
     """MODEL_EXPORT_RELEASE_MODE: ``hold_all`` (unset or empty means this)
     holds every export that passes the checks for staff release; ``auto``
-    issues the link at once. Any other value is a ConfigurationError (export
-    off)."""
+    issues the link at once, and is accepted only with the content checks
+    enforced (MODEL_EXPORT_CONTENT_CHECKS, see ``load``). Any other value is
+    a ConfigurationError (export off)."""
     raw = (environ.get("MODEL_EXPORT_RELEASE_MODE") or "").strip().lower()
     if not raw:
         return ReleaseMode.HOLD_ALL.value
