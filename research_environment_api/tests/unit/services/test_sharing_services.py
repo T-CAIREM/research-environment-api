@@ -621,6 +621,23 @@ class TestDetailAndMounts:
         project.return_value = sharing_project(parent="folders/1")
         assert services.specify_buckets_fusing_permissions(["b"], OWNER) == {}
 
+    @pytest.mark.parametrize("error", ["NotFound", "Forbidden", "PermissionDenied"])
+    def test_no_mount_for_a_bucket_that_cannot_be_read(self, env, bucket, error):
+        """A name this service cannot find or cannot read is left out of the
+        mounts; the other requested buckets are still mounted."""
+        refused = getattr(google_exceptions, error)("x")
+
+        def get_bucket(name):
+            if name == "other":
+                raise refused
+            return bucket
+
+        env.get_bucket.side_effect = get_bucket
+        assert services.specify_buckets_fusing_permissions(["b", "other"], OWNER) == {
+            "b": enums.BucketPermissions.READ_WRITE
+        }
+        assert services.specify_buckets_fusing_permissions(["other"], OWNER) == {}
+
     def test_list_accessible_buckets_in_project(self, env, bucket):
         unlabelled = FakeBucket(name="other", labels={}, bindings=standard_bindings())
         env.list_buckets.return_value = [bucket, unlabelled]

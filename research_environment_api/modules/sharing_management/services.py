@@ -356,7 +356,14 @@ def _specify_bucket_fusing_permissions(
     """The mount mode for a workbench: read_write for the owner and read-write
     sharees, read for read-only sharees, nothing for any other bucket."""
     storage_client = app.config.google_cloud_storage_client
-    bucket = storage_client.get_bucket(bucket_name)
+    try:
+        bucket = storage_client.get_bucket(bucket_name)
+    # A bucket this service cannot find or cannot read is not one of its
+    # shared buckets: it is left out of the mounts rather than failing the
+    # whole request. Forbidden covers PermissionDenied, which subclasses it.
+    except (google_exceptions.NotFound, google_exceptions.Forbidden):
+        logger.warning("Not mounting %s: the bucket could not be read", bucket_name)
+        return None
     if not access.is_platform_shared_bucket(bucket):
         logger.warning("Not mounting %s: not a shared bucket", bucket_name)
         return None
