@@ -2,6 +2,7 @@ import random
 import string
 from typing import Iterable, Optional, Union
 
+from google.api_core import exceptions as google_exceptions
 from google.cloud import billing_v1
 from google.cloud.resourcemanager_v3.types.projects import Project as GoogleProject
 
@@ -23,6 +24,11 @@ from research_environment_api.modules.sharing_management.services import (
     list_accessible_buckets_in_project,
 )
 from research_environment_api.modules.workspace_management import entities
+from research_environment_api.modules.workspace_management.ownership import (
+    ACTIVE,
+    OWNER_LABEL,
+    SHARING_PROJECT_LABEL,
+)
 from research_environment_api.modules.monitoring_management import (
     models,
     monitoring as monitoring_services,
@@ -155,9 +161,10 @@ def list_active_shared_workspaces(
             session.expunge_all()
 
     shared_projects = [
-        get_active_shared_google_project(project_id=bucket.project_id)
+        project
         for bucket in shared_buckets
         if bucket.project_id not in gcp_projects_ids
+        and (project := get_active_shared_google_project(bucket.project_id)) is not None
     ]
 
     accessible_workspaces = list(gcp_projects) + shared_projects
@@ -187,6 +194,9 @@ def list_active_shared_workspaces(
     return provisioned_workspaces + workspace_scaffoldings
 
 
+# Search is eventually consistent (see _list_projects_in_folder): the research
+# workspaces below are still searched for, so one created a moment ago can be
+# missing from the listing for a few minutes.
 def _filter_google_projects(filtering_query: str) -> Iterable[GoogleProject]:
     return app.config.google_cloud_resource_client.search_projects(
         query=filtering_query
@@ -207,11 +217,55 @@ def _list_all_active_google_projects() -> Iterable[GoogleProject]:
     return _filter_google_projects(filtering_query)
 
 
+def _is_active(project: GoogleProject) -> bool:
+    state = getattr(project, "state", None)
+    return getattr(state, "name", str(state)) == ACTIVE
+
+
+def _get_google_project(project_id: str) -> Optional[GoogleProject]:
+    """One project, read by name: strongly consistent, unlike search."""
+    try:
+        return app.config.google_cloud_resource_client.get_project(
+            name=f"projects/{project_id}"
+        )
+    except (google_exceptions.NotFound, google_exceptions.PermissionDenied):
+        return None
+
+
+def _list_projects_in_folder(folder_id) -> Iterable[GoogleProject]:
+    """The active projects directly under a folder.
+
+    Resource Manager's project *search* is eventually consistent: a project
+    created a moment ago is not returned for minutes, so a workspace was
+    missing from its owner's listing right after it had been created. A list
+    by parent folder is read from the hierarchy and has no such lag; the
+    labels are filtered here instead of in the query.
+    """
+    folder = str(folder_id or "").strip()
+    parent = folder if folder.startswith("folders/") else f"folders/{folder}"
+    return [
+        project
+        for project in app.config.google_cloud_resource_client.list_projects(
+            parent=parent
+        )
+        if _is_active(project)
+    ]
+
+
+def _is_sharing_project(project: GoogleProject) -> bool:
+    key, value = SHARING_PROJECT_LABEL
+    return project.labels.get(key) == value
+
+
 def _list_active_shared_google_projects(
     username: str,
 ) -> Iterable[GoogleProject]:
-    filtering_query = f"labels.cloud_identity_username:{username} lifecycleState:ACTIVE labels.type:data-sharing"
-    return _filter_google_projects(filtering_query)
+    return [
+        project
+        for project in _list_projects_in_folder(app.config.sharing_folder_id)
+        if _is_sharing_project(project)
+        and same_identity(project.labels.get(OWNER_LABEL), username)
+    ]
 
 
 def get_active_google_project(
@@ -224,9 +278,13 @@ def get_active_google_project(
 
 def get_active_shared_google_project(
     project_id: str,
-) -> GoogleProject:
-    filtering_query = f"id:{project_id} lifecycleState:ACTIVE labels.type:data-sharing"
-    return _filter_google_projects(filtering_query)[0]
+) -> Optional[GoogleProject]:
+    """The active sharing project of that id, or None when it is not one
+    (gone, being deleted, or never a sharing project)."""
+    project = _get_google_project(project_id)
+    if project is None or not _is_active(project) or not _is_sharing_project(project):
+        return None
+    return project
 
 
 def _build_workspace_entity(
@@ -423,12 +481,11 @@ def _get_collaborative_workspaces(email: str) -> list:
     collaborative_projects = []
     for workspace_id in collaborative_workspace_ids:
         try:
-            project_filter = f"id:{workspace_id} lifecycleState:ACTIVE"
-            projects = _filter_google_projects(project_filter)
-            if projects:
-                collaborative_projects.extend(projects)
+            project = _get_google_project(workspace_id)
         except Exception:
             continue
+        if project is not None and _is_active(project):
+            collaborative_projects.append(project)
 
     return collaborative_projects
 
