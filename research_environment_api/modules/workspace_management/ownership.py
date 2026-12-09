@@ -100,6 +100,23 @@ class OwnershipCheckUnavailableError(OwnershipError):
     default_message = "The workspace could not be checked; try again later."
 
 
+class WorkspaceListUnavailableError(OwnershipError):
+    code = "workspace_list_unavailable"
+    status = 503
+    default_message = "Workspaces could not be listed; try again later."
+
+
+class WorkspacesNotConfiguredError(OwnershipError):
+    """A setting the listing needs holds no value. Answered like the other
+    configuration faults of this API — 503, with its own code — because it is
+    not the caller's request that is wrong and retrying works once an
+    operator has set it."""
+
+    code = "workspaces_not_configured"
+    status = 503
+    default_message = "Workspaces are not configured; this needs an operator."
+
+
 class ActingUserRequiredError(OwnershipError):
     code = "acting_user_required"
     status = 400

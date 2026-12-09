@@ -8,7 +8,7 @@ from unittest.mock import MagicMock
 import pytest
 from google.api_core import exceptions as google_exceptions
 
-from research_environment_api.modules.workspace_management import services
+from research_environment_api.modules.workspace_management import ownership, services
 
 SHARING_FOLDER = "222"
 OWNER = "owner@example.org"
@@ -50,15 +50,17 @@ class TestSharingProjectList:
     def test_lists_the_configured_folder(self, resource_client):
         resource_client.list_projects.return_value = [project()]
         assert [
-            p.project_id for p in services._list_active_shared_google_projects(USERNAME)
+            p.project_id for p in services._list_active_shared_google_projects(OWNER)
         ] == ["share-owner-1"]
         assert resource_client.list_projects.call_args.kwargs == {
             "parent": f"folders/{SHARING_FOLDER}"
         }
+        # One listing call answers the request.
+        assert resource_client.list_projects.call_count == 1
 
     def test_a_folder_id_already_in_resource_form(self, resource_client, mock_config):
         mock_config.sharing_folder_id = f"folders/{SHARING_FOLDER}"
-        services._list_active_shared_google_projects(USERNAME)
+        services._list_active_shared_google_projects(OWNER)
         assert resource_client.list_projects.call_args.kwargs == {
             "parent": f"folders/{SHARING_FOLDER}"
         }
@@ -73,13 +75,69 @@ class TestSharingProjectList:
     )
     def test_what_is_left_out(self, resource_client, change):
         resource_client.list_projects.return_value = [project(**change)]
-        assert services._list_active_shared_google_projects(USERNAME) == []
+        assert services._list_active_shared_google_projects(OWNER) == []
 
     def test_the_owner_is_compared_by_identity(self, resource_client):
         resource_client.list_projects.return_value = [project()]
-        for named in (OWNER, " Owner@Example.ORG ", "Owner"):
+        for named in (OWNER, " Owner@Example.ORG "):
             assert services._list_active_shared_google_projects(named)
         assert services._list_active_shared_google_projects("owner@other.example") == []
+
+    @pytest.mark.parametrize("named", [USERNAME, "Owner", "", None])
+    def test_a_caller_not_named_by_address_lists_nothing(self, resource_client, named):
+        """The caller is named by an address: a bare username is the stored
+        form of an owner label and names nobody here, as in the ownership
+        checks (identities.acting_identity_key)."""
+        resource_client.list_projects.return_value = [project()]
+        assert services._list_active_shared_google_projects(named) == []
+
+    def test_the_listing_asks_for_the_callers_own_address(
+        self, resource_client, mocker, mock_db_session
+    ):
+        """The whole route, not the helper: the address reaches the owner
+        comparison, so the same local part in another domain lists nothing.
+        Before, the query's split-off username was passed and matched."""
+        mocker.patch.object(
+            services.monitoring_services, "list_active_workflows", return_value=[]
+        )
+        mocker.patch.object(
+            services, "_build_shared_workspace_entity", return_value=None
+        )
+        query = mock_db_session.query.return_value.filter_by.return_value
+        query.distinct.return_value.all.return_value = []
+        resource_client.list_projects.return_value = [project()]
+
+        listed = services.list_active_shared_workspaces(
+            services.entities.SharedWorkspaceListQuery(email="owner@other.example")
+        )
+        assert listed == []
+
+
+class TestFolderListingFailures:
+    """Neither a setting with no value nor a failed listing is a 500."""
+
+    @pytest.mark.parametrize("unset", ["", "   ", "folders/", None])
+    def test_a_folder_setting_with_no_value_is_a_configuration_error(
+        self, resource_client, mock_config, unset
+    ):
+        mock_config.sharing_folder_id = unset
+        with pytest.raises(ownership.WorkspacesNotConfiguredError) as refusal:
+            services._list_active_shared_google_projects(OWNER)
+        assert refusal.value.status == 503
+        assert refusal.value.code == "workspaces_not_configured"
+        resource_client.list_projects.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "error", ["PermissionDenied", "ServiceUnavailable", "InvalidArgument"]
+    )
+    def test_a_failed_listing_is_retryable(self, resource_client, error):
+        resource_client.list_projects.side_effect = getattr(google_exceptions, error)(
+            "x"
+        )
+        with pytest.raises(ownership.WorkspaceListUnavailableError) as refusal:
+            services._list_active_shared_google_projects(OWNER)
+        assert refusal.value.status == 503
+        assert refusal.value.code == "workspace_list_unavailable"
 
 
 class TestSingleSharingProject:

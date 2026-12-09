@@ -8,7 +8,11 @@ from google.cloud.resourcemanager_v3.types.projects import Project as GoogleProj
 
 from research_environment_api.background import enums, schedulers
 from research_environment_api.modules.app import app
-from research_environment_api.modules.identities import same_identity
+from research_environment_api.modules.identities import (
+    acting_identity_key,
+    same_identity,
+)
+from research_environment_api.modules.logger import logger
 from research_environment_api.modules.workbench_management.services import (
     list_workbenches,
 )
@@ -28,6 +32,8 @@ from research_environment_api.modules.workspace_management.ownership import (
     ACTIVE,
     OWNER_LABEL,
     SHARING_PROJECT_LABEL,
+    WorkspaceListUnavailableError,
+    WorkspacesNotConfiguredError,
 )
 from research_environment_api.modules.monitoring_management import (
     models,
@@ -140,7 +146,7 @@ def list_active_shared_workspaces(
     shared_workspace_list_query: entities.SharedWorkspaceListQuery,
 ) -> Iterable[Union[entities.SharedWorkspace, entities.EntityScaffolding]]:
     gcp_projects = _list_active_shared_google_projects(
-        shared_workspace_list_query.username
+        shared_workspace_list_query.email
     )
     workflows_in_progress = monitoring_services.list_active_workflows(
         shared_workspace_list_query.email
@@ -233,23 +239,33 @@ def _get_google_project(project_id: str) -> Optional[GoogleProject]:
 
 
 def _list_projects_in_folder(folder_id) -> Iterable[GoogleProject]:
-    """The active projects directly under a folder.
+    """The active projects directly under a folder, in one listing call.
 
     Resource Manager's project *search* is eventually consistent: a project
     created a moment ago is not returned for minutes, so a workspace was
     missing from its owner's listing right after it had been created. A list
     by parent folder is read from the hierarchy and has no such lag; the
-    labels are filtered here instead of in the query.
+    labels are filtered here instead of in the query. Only the folder's
+    direct children are listed, which is where the platform creates them.
+
+    A folder setting that holds no value would ask for "folders/", which
+    Resource Manager refuses; a failed or refused listing says nothing about
+    the caller. Neither is the request's fault, so neither is a 500.
     """
-    folder = str(folder_id or "").strip()
-    parent = folder if folder.startswith("folders/") else f"folders/{folder}"
-    return [
-        project
-        for project in app.config.google_cloud_resource_client.list_projects(
-            parent=parent
+    folder = str(folder_id or "").strip().removeprefix("folders/")
+    if not folder:
+        logger.error("The sharing folder setting holds no value")
+        raise WorkspacesNotConfiguredError
+    try:
+        projects = list(
+            app.config.google_cloud_resource_client.list_projects(
+                parent=f"folders/{folder}"
+            )
         )
-        if _is_active(project)
-    ]
+    except Exception as error:
+        logger.warning("The folder listing failed: %s", type(error).__name__)
+        raise WorkspaceListUnavailableError
+    return [project for project in projects if _is_active(project)]
 
 
 def _is_sharing_project(project: GoogleProject) -> bool:
@@ -258,13 +274,22 @@ def _is_sharing_project(project: GoogleProject) -> bool:
 
 
 def _list_active_shared_google_projects(
-    username: str,
+    user_email: str,
 ) -> Iterable[GoogleProject]:
+    """The caller's own sharing projects in the configured folder.
+
+    The owner is matched by the rule the ownership checks use: the caller is
+    named by an address, so a bare username names nobody, and an address in
+    another domain with the same part before "@" is a different user and
+    matches no owner label (identities.acting_identity_key).
+    """
+    if not acting_identity_key(user_email):
+        return []
     return [
         project
         for project in _list_projects_in_folder(app.config.sharing_folder_id)
         if _is_sharing_project(project)
-        and same_identity(project.labels.get(OWNER_LABEL), username)
+        and same_identity(project.labels.get(OWNER_LABEL), user_email)
     ]
 
 
