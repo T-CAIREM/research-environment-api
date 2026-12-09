@@ -1,5 +1,6 @@
 import random
 import string
+import time
 from typing import Iterable, Optional, Union
 
 from google.api_core import exceptions as google_exceptions
@@ -103,7 +104,13 @@ def delete_shared_workspace(
 def list_active_workspaces(
     workspace_list_query: entities.WorkspaceListQuery,
 ) -> Iterable[Union[entities.Workspace, entities.EntityScaffolding]]:
-    gcp_projects = _list_active_google_projects(workspace_list_query.username)
+    workflows_in_progress = monitoring_services.list_active_workflows(
+        workspace_list_query.email
+    )
+    gcp_projects = _list_active_google_projects(
+        workspace_list_query.username,
+        fresh=_workspace_change_in_progress(workflows_in_progress),
+    )
     collaborative_projects = _get_collaborative_workspaces(workspace_list_query.email)
 
     all_projects = list(gcp_projects)
@@ -113,9 +120,6 @@ def list_active_workspaces(
         if collab_project.project_id not in owned_project_ids:
             all_projects.append(collab_project)
 
-    workflows_in_progress = monitoring_services.list_active_workflows(
-        workspace_list_query.email
-    )
     provisioned_workspaces = [
         workspace
         for project in all_projects
@@ -145,11 +149,12 @@ def list_active_workspaces(
 def list_active_shared_workspaces(
     shared_workspace_list_query: entities.SharedWorkspaceListQuery,
 ) -> Iterable[Union[entities.SharedWorkspace, entities.EntityScaffolding]]:
-    gcp_projects = _list_active_shared_google_projects(
-        shared_workspace_list_query.email
-    )
     workflows_in_progress = monitoring_services.list_active_workflows(
         shared_workspace_list_query.email
+    )
+    gcp_projects = _list_active_shared_google_projects(
+        shared_workspace_list_query.email,
+        fresh=_workspace_change_in_progress(workflows_in_progress),
     )
     gcp_projects_ids = [gcp_project.project_id for gcp_project in gcp_projects]
 
@@ -200,32 +205,65 @@ def list_active_shared_workspaces(
     return provisioned_workspaces + workspace_scaffoldings
 
 
-# Search is eventually consistent (see _list_projects_in_folder): the research
-# workspaces below are still searched for, so one created a moment ago can be
-# missing from the listing for a few minutes.
-def _filter_google_projects(filtering_query: str) -> Iterable[GoogleProject]:
-    return app.config.google_cloud_resource_client.search_projects(
-        query=filtering_query
-    ).projects
+def _owner_label_matches(project: GoogleProject, username: str) -> bool:
+    """Whether the project's owner label names ``username``.
+
+    This stands in for the term ``labels.cloud_identity_username:<username>``
+    of the search query the workspace listing used, and keeps that term's
+    semantics. Measured against the live service, the term matched the label's
+    whole value (a shortened value matched nothing without a trailing "*") and
+    matched whatever the case of either side. ``same_identity`` compares two
+    values that hold no "@" exactly that way, stripped and lower-cased as
+    whole values, and neither side can hold one here: a label value cannot,
+    and the username is the part of the caller's address before it. So the
+    same projects match as before, and the address rule of ``same_identity``
+    is not reached.
+
+    An empty username names nobody and matches nothing, where the search query
+    was refused as malformed (and answered 500).
+    """
+    return same_identity(project.labels.get(OWNER_LABEL), username)
 
 
 def _list_active_google_projects(
     username: str,
+    fresh: bool = False,
 ) -> Iterable[GoogleProject]:
-    filtering_query = f"labels.cloud_identity_username:{username} lifecycleState:ACTIVE parent.id:{app.config.workbenches_parent_project_id}"
-    return _filter_google_projects(filtering_query)
+    """The caller's own workspaces in the configured workspaces folder.
+
+    Read from the hierarchy rather than from project search, for the reason
+    ``_list_projects_in_folder`` gives: search did not return workspaces
+    created in the hours before, so a researcher's new workspace was missing
+    from this listing and they made another one. The owner label is compared
+    here instead of in a query (``_owner_label_matches``).
+    """
+    return [
+        project
+        for project in _list_projects_in_folder(_workspaces_folder(), fresh=fresh)
+        if _owner_label_matches(project, username)
+    ]
 
 
 def _list_all_active_google_projects() -> Iterable[GoogleProject]:
-    filtering_query = (
-        f"lifecycleState:ACTIVE parent.id:{app.config.workbenches_parent_project_id}"
-    )
-    return _filter_google_projects(filtering_query)
+    """Every active workspace in the configured folder, whoever owns it, for
+    the views that act on all of them. From the hierarchy for the same reason,
+    and here it decides what is acted on: a teardown that cannot see a
+    workspace leaves its workbenches running."""
+    return _list_projects_in_folder(_workspaces_folder())
 
 
 def _is_active(project: GoogleProject) -> bool:
     state = getattr(project, "state", None)
     return getattr(state, "name", str(state)) == ACTIVE
+
+
+def _configured_folder(folder_id, kind: str) -> str:
+    """A configured folder's resource name ("folders/<id>")."""
+    folder = str(folder_id or "").strip().removeprefix("folders/")
+    if not folder:
+        logger.error("The %s folder setting holds no value", kind)
+        raise WorkspacesNotConfiguredError
+    return f"folders/{folder}"
 
 
 def _sharing_folder() -> str:
@@ -234,11 +272,16 @@ def _sharing_folder() -> str:
     The same comparison the shared-bucket check uses, so a project is read
     as a sharing project by both or by neither.
     """
-    folder = str(app.config.sharing_folder_id or "").strip().removeprefix("folders/")
-    if not folder:
-        logger.error("The sharing folder setting holds no value")
-        raise WorkspacesNotConfiguredError
-    return f"folders/{folder}"
+    return _configured_folder(app.config.sharing_folder_id, "sharing")
+
+
+def _workspaces_folder() -> str:
+    """The configured workspaces folder's resource name ("folders/<id>").
+
+    The same resource name the workspace ownership check compares a project's
+    parent with, so a project is read as a workspace by both or by neither.
+    """
+    return _configured_folder(app.config.workbenches_parent_project_id, "workspaces")
 
 
 def _get_google_project(project_id: str) -> Optional[GoogleProject]:
@@ -260,31 +303,66 @@ def _get_google_project(project_id: str) -> Optional[GoogleProject]:
         return None
 
 
-def _list_projects_in_folder(folder: str) -> Iterable[GoogleProject]:
-    """The active projects directly under a folder, in one listing call.
+# The page the listing asks for. Resource Manager serves fewer than asked
+# whenever it chooses to, and measured against a mature deployment it serves a
+# few hundred at most, so a folder that size is read in a few calls however
+# large a page is asked for. Asking large costs nothing and takes advantage of
+# a larger page wherever the service serves one.
+FOLDER_PAGE_SIZE = 1000
+
+# A folder's listing is kept for a few seconds per process. Listing a mature
+# deployment's workspaces folder takes a few calls and about a second, and the
+# environments page lists a folder on every load and on every refresh of its
+# cards, for every user looking at it; within this window they share one
+# listing. It is short enough that a workspace another process created or
+# deleted is listed almost at once, and the caller who is waiting for one does
+# not wait at all: the routes read the hierarchy afresh while that caller has
+# a workspace being created or destroyed (``fresh``). A failed listing is
+# never kept.
+FOLDER_LISTING_TTL_SECONDS = 5
+_folder_listings: dict[str, tuple[float, list]] = {}
+
+
+def _clear_folder_listings():
+    _folder_listings.clear()
+
+
+def _list_projects_in_folder(
+    folder: str, fresh: bool = False
+) -> Iterable[GoogleProject]:
+    """The active projects directly under a folder.
 
     Resource Manager's project *search* is eventually consistent: a project
-    created a moment ago is not returned for minutes, so a workspace was
+    created a moment ago is not returned for hours, so a workspace was
     missing from its owner's listing right after it had been created. A list
     by parent folder is read from the hierarchy and has no such lag; the
     labels are filtered here instead of in the query. Only the folder's
     direct children are listed, which is where the platform creates them.
 
-    The whole folder is read on every call. That is one call per request
-    today; a cache or a server-side filter is the answer if the folder grows
-    to a size where it is not.
+    The whole folder is read, in pages of ``FOLDER_PAGE_SIZE``, and kept for
+    ``FOLDER_LISTING_TTL_SECONDS`` (see above). ``fresh`` skips what was kept
+    and replaces it.
 
     A failed or refused listing says nothing about the caller, so it is not
     the request's fault and not a 500.
     """
+    now = time.monotonic()
+    kept = _folder_listings.get(folder)
+    if not fresh and kept and now - kept[0] < FOLDER_LISTING_TTL_SECONDS:
+        # A copy: what is kept answers the next caller too.
+        return list(kept[1])
     try:
         projects = list(
-            app.config.google_cloud_resource_client.list_projects(parent=folder)
+            app.config.google_cloud_resource_client.list_projects(
+                request={"parent": folder, "page_size": FOLDER_PAGE_SIZE}
+            )
         )
     except Exception as error:
         logger.warning("The folder listing failed: %s", type(error).__name__)
         raise WorkspaceListUnavailableError
-    return [project for project in projects if _is_active(project)]
+    active = [project for project in projects if _is_active(project)]
+    _folder_listings[folder] = (now, active)
+    return list(active)
 
 
 def _is_sharing_project(project: GoogleProject) -> bool:
@@ -294,6 +372,7 @@ def _is_sharing_project(project: GoogleProject) -> bool:
 
 def _list_active_shared_google_projects(
     user_email: str,
+    fresh: bool = False,
 ) -> Iterable[GoogleProject]:
     """The caller's own sharing projects in the configured folder.
 
@@ -306,7 +385,7 @@ def _list_active_shared_google_projects(
         return []
     return [
         project
-        for project in _list_projects_in_folder(_sharing_folder())
+        for project in _list_projects_in_folder(_sharing_folder(), fresh=fresh)
         if _is_sharing_project(project)
         and same_identity(project.labels.get(OWNER_LABEL), user_email)
     ]
@@ -315,9 +394,28 @@ def _list_active_shared_google_projects(
 def get_active_google_project(
     project_id: str,
     username: str,
-) -> GoogleProject:
-    filtering_query = f"id:{project_id} labels.cloud_identity_username:{username} lifecycleState:ACTIVE"
-    return _filter_google_projects(filtering_query)[0]
+) -> Optional[GoogleProject]:
+    """The caller's active workspace of that id, read by name, or None when
+    it is not one (gone, being deleted, someone else's, or not in the
+    configured workspaces folder).
+
+    Read by name, so it is strongly consistent and finds a workspace created
+    a moment ago, where the search this replaces found none for hours. The
+    conditions the search query imposed -- owner label and ACTIVE -- are kept,
+    and the folder is required as well, for the reason
+    ``get_active_shared_google_project`` requires its folder: a project
+    labelled with a username elsewhere is not one of this deployment's
+    workspaces.
+    """
+    project = _get_google_project(project_id)
+    if (
+        project is None
+        or not _is_active(project)
+        or project.parent != _workspaces_folder()
+        or not _owner_label_matches(project, username)
+    ):
+        return None
+    return project
 
 
 def get_active_shared_google_project(
@@ -499,22 +597,41 @@ def _build_billing_entity(project_name: str):
     return billing_info_entity
 
 
+# The workflows that add a project to, or take one out of, a configured
+# folder, and so change what the listings read from the hierarchy.
+WORKSPACE_CHANGE_BUILD_TYPES = (
+    enums.BuildType.WORKSPACE_CREATION,
+    enums.BuildType.WORKSPACE_DELETION,
+    enums.BuildType.SHARED_WORKSPACE_CREATION,
+    enums.BuildType.SHARED_WORKSPACE_DELETION,
+)
+
+
 def _match_workspace_workflow(
     gcp_project_id: str, workflows_in_progress: Iterable[models.WorkbenchActivity]
 ) -> Optional[models.WorkbenchActivity]:
     return next(
         filter(
             lambda workflow: workflow.workspace_id == gcp_project_id
-            and workflow.build_type
-            in [
-                enums.BuildType.WORKSPACE_CREATION,
-                enums.BuildType.WORKSPACE_DELETION,
-                enums.BuildType.SHARED_WORKSPACE_CREATION,
-                enums.BuildType.SHARED_WORKSPACE_DELETION,
-            ],
+            and workflow.build_type in WORKSPACE_CHANGE_BUILD_TYPES,
             workflows_in_progress,
         ),
         None,
+    )
+
+
+def _workspace_change_in_progress(
+    workflows_in_progress: Iterable[models.WorkbenchActivity],
+) -> bool:
+    """Whether a workspace of the caller's is being created or destroyed.
+
+    While one is, the caller is watching for it to appear or disappear, so
+    their listing is read from the hierarchy afresh rather than from what was
+    kept for a few seconds.
+    """
+    return any(
+        workflow.build_type in WORKSPACE_CHANGE_BUILD_TYPES
+        for workflow in workflows_in_progress
     )
 
 
