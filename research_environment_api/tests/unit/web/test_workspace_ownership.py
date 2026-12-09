@@ -18,6 +18,7 @@ SHARING_FOLDER = "222"
 OWNER = "owner@example.org"
 OTHER = "other@example.org"
 AUTH = {"Authorization": "Bearer t"}
+NOTIFICATION_ID = "0b7e6a0e-8a63-4a59-9f4e-2a8c2d3d9a11"
 
 
 def project(
@@ -712,6 +713,28 @@ class TestCollaboratorRoutes:
             ).status_code
             == 404
         )
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            {"notification_id": NOTIFICATION_ID, "user_email": {"a": 1}},
+            {"notification_id": NOTIFICATION_ID, "user_email": [OWNER]},
+            {"notification_id": NOTIFICATION_ID, "user_email": 7},
+            {"notification_id": NOTIFICATION_ID, "user_email": "owner"},
+            {"notification_id": {"a": 1}, "user_email": OWNER},
+            {"notification_id": "not-a-uuid"},
+            {"user_email": OWNER},
+        ],
+    )
+    def test_mark_viewed_rejects_a_malformed_body(self, api, collab, body):
+        """The route loads its body through a schema like its siblings; the
+        app-wide handler in wsgi.py turns the failure into a 400."""
+        import marshmallow
+
+        collab["get_collaborator_record_workspace"].return_value = "ws-owner-1"
+        with pytest.raises(marshmallow.ValidationError):
+            api.post("/workbench/mark-notification-viewed", json=body, headers=AUTH)
+        collab["mark_notification_as_viewed"].assert_not_called()
 
 
 class TestCreationRecord:

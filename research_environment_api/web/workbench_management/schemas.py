@@ -102,6 +102,12 @@ class WorkbenchNotificationRequest(Schema):
     user_email = fields.Email(load_default=None)
 
 
+class NotificationMarkAsViewedRequest(Schema):
+    notification_id = fields.UUID(required=True)
+    # Optional acting user; when given, the user must own the workspace.
+    user_email = fields.Email(load_default=None)
+
+
 class WorkbenchNotification(Schema):
     id = fields.UUID(required=True)
     email = fields.Email(required=True)

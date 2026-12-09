@@ -379,10 +379,12 @@ def mark_notification_viewed():
         200:
           description: Notification marked as viewed.
     """
-    body = request.get_json()
-    notification_id = body.get("notification_id")
+    mark_viewed_request = schemas.NotificationMarkAsViewedRequest().load(
+        request.get_json()
+    )
+    notification_id = mark_viewed_request["notification_id"]
     user_email = ownership.require_acting_user(
-        body.get("user_email"), "Notification request"
+        mark_viewed_request["user_email"], "Notification request"
     )
     if user_email:
         workspace_project_id = services.get_collaborator_record_workspace(
