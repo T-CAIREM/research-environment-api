@@ -18,7 +18,10 @@ from dataclasses import dataclass
 from os import environ
 
 from research_environment_api.modules.logger import logger
-from research_environment_api.modules.sharing_management.enums import ReleaseMode
+from research_environment_api.modules.sharing_management.enums import (
+    ContentChecks,
+    ReleaseMode,
+)
 
 DEFAULT_ALLOWED_EXTENSIONS = (
     ".pt,.pth,.safetensors,.onnx,.gguf,.h5,.keras,.tflite,.pkl,.joblib,.rds"
@@ -55,6 +58,7 @@ DEFAULT_MAX_PENDING_PER_USER = 5
 DEFAULT_STAFF_LINK_SECONDS = 4 * 3600
 DEFAULT_REQUEST_BUDGET_SECONDS = 45
 DEFAULT_COPY_QUEUE = "celery"
+DEFAULT_CONTENT_CHECKS = ContentChecks.ADVISORY.value
 
 
 # Settings for which 0 has a meaning: no limit (the per-user and per-bucket
@@ -136,6 +140,7 @@ class ExportConfig:
     r_table_rows: int = DEFAULT_R_TABLE_ROWS
     member_inflate_max_bytes: int = DEFAULT_MEMBER_INFLATE_MAX_BYTES
     release_mode: str = "hold_all"
+    content_checks: str = DEFAULT_CONTENT_CHECKS
     max_pending_per_user: int = DEFAULT_MAX_PENDING_PER_USER
     staff: tuple = ()
     staff_link_seconds: int = DEFAULT_STAFF_LINK_SECONDS
@@ -159,6 +164,16 @@ class ExportConfig:
     def holds_for_release(self) -> bool:
         """Whether an export that passes the checks waits for staff release."""
         return self.release_mode != "auto"
+
+    @property
+    def content_checks_enforced(self) -> bool:
+        """Whether a finding about the file's content refuses the request."""
+        return self.content_checks == ContentChecks.ENFORCE.value
+
+    @property
+    def content_checks_run(self) -> bool:
+        """Whether the content checks run at all."""
+        return self.content_checks != ContentChecks.OFF.value
 
     @property
     def size_cap(self) -> int:
@@ -286,6 +301,11 @@ def load() -> ExportConfig:
             "Model export holds every export for release and MODEL_EXPORT_STAFF "
             "is empty: nobody can release them."
         )
+    if cfg.enabled and not cfg.content_checks_enforced and not cfg.holds_for_release:
+        _warn_once(
+            f"Model export content checks are {cfg.content_checks} and exports are "
+            "not held for release: nothing judges what a file holds."
+        )
     return cfg
 
 
@@ -375,6 +395,7 @@ def _load() -> ExportConfig:
             "MODEL_EXPORT_MEMBER_INFLATE_MAX_BYTES", DEFAULT_MEMBER_INFLATE_MAX_BYTES
         ),
         release_mode=release_mode(),
+        content_checks=content_checks(),
         max_pending_per_user=_int(
             "MODEL_EXPORT_MAX_PENDING_PER_USER", DEFAULT_MAX_PENDING_PER_USER
         ),
@@ -403,7 +424,25 @@ def _load() -> ExportConfig:
 
 
 RELEASE_MODES = tuple(mode.value for mode in ReleaseMode)
+CONTENT_CHECK_MODES = tuple(mode.value for mode in ContentChecks)
 _STAFF_ADDRESS = re.compile(r"[^@\s,]+@[^@\s,]+\.[^@\s,]+\Z")
+
+
+def content_checks() -> str:
+    """MODEL_EXPORT_CONTENT_CHECKS: what a finding about a file's content
+    does. ``advisory`` (unset or empty means this) runs the checks and keeps
+    their outcome on the record for the reviewer, refusing nothing;
+    ``enforce`` refuses the request on a finding; ``off`` runs no content
+    check. Any other value is a ConfigurationError (export off)."""
+    raw = (environ.get("MODEL_EXPORT_CONTENT_CHECKS") or "").strip().lower()
+    if not raw:
+        return DEFAULT_CONTENT_CHECKS
+    if raw not in CONTENT_CHECK_MODES:
+        raise ConfigurationError(
+            f"MODEL_EXPORT_CONTENT_CHECKS must be one of "
+            f"{', '.join(CONTENT_CHECK_MODES)}, got {raw!r}"
+        )
+    return raw
 
 
 def release_mode() -> str:

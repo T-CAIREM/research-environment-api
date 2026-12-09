@@ -201,6 +201,39 @@ def test_invalid_release_mode_turns_export_off(monkeypatch, value):
         export_config.load()
 
 
+@pytest.mark.parametrize(
+    "value, mode",
+    [
+        (None, "advisory"),
+        ("", "advisory"),
+        ("   ", "advisory"),
+        ("advisory", "advisory"),
+        ("ENFORCE", "enforce"),
+        (" enforce ", "enforce"),
+        ("Off", "off"),
+    ],
+)
+def test_content_checks(monkeypatch, value, mode):
+    if value is None:
+        monkeypatch.delenv("MODEL_EXPORT_CONTENT_CHECKS", raising=False)
+    else:
+        monkeypatch.setenv("MODEL_EXPORT_CONTENT_CHECKS", value)
+    cfg = export_config.load()
+    assert cfg.content_checks == mode
+    assert cfg.content_checks_enforced == (mode == "enforce")
+    assert cfg.content_checks_run == (mode != "off")
+
+
+@pytest.mark.parametrize(
+    "value", ["advise", "on", "true", "0", "enforced", "light", "advisory,off"]
+)
+def test_invalid_content_checks_turns_export_off(monkeypatch, value):
+    monkeypatch.setenv("MODEL_EXPORT_CONTENT_CHECKS", value)
+    with pytest.raises(export_config.ConfigurationError) as error:
+        export_config.load()
+    assert "MODEL_EXPORT_CONTENT_CHECKS" in str(error.value)
+
+
 def test_staff_list(monkeypatch):
     monkeypatch.setenv("MODEL_EXPORT_STAFF", " Reviewer@Example.org, ,b@example.org")
     assert export_config.load().staff == ("b@example.org", "reviewer@example.org")

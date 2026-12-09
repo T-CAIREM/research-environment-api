@@ -46,6 +46,16 @@ class ReleaseMode(StrEnum):
     AUTO = "auto"
 
 
+class ContentChecks(StrEnum):
+    """What the checks of a file's content do: refuse the request
+    (``enforce``), run and only tell the reviewer (``advisory``), or not run
+    (``off``)."""
+
+    ENFORCE = "enforce"
+    ADVISORY = "advisory"
+    OFF = "off"
+
+
 class DenyReason(StrEnum):
     CONTAINS_DATA = "contains_data"
     NOT_A_MODEL = "not_a_model"

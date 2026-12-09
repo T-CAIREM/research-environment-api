@@ -99,16 +99,50 @@ def test_bucket_limit(sessions):
         export._reserve(record(30), cfg)
 
 
+def refuse(reason):
+    refused = record(1)
+    refused.decision = "refused"
+    refused.reason = reason
+    export._store_final(refused)
+
+
 def test_refusal_budget(sessions):
-    cfg = replace(export_config.load(), user_refusal_limit=2)
+    cfg = replace(export_config.load(), user_refusal_limit=2, content_checks="enforce")
     for reason in ("signature_mismatch", "quota_exceeded", "content_refused"):
-        refused = record(1)
-        refused.decision = "refused"
-        refused.reason = reason
-        export._store_final(refused)
+        refuse(reason)
     # quota_exceeded does not count: two counted refusals reach the budget.
     with pytest.raises(QuotaExceededError):
         export._check_refusal_budget(record(1), cfg)
+
+
+def test_refusal_budget_without_the_enforced_checks(sessions):
+    """With the content checks advisory nothing is refused on content, so
+    content refusals of the window do not count; the rest do."""
+    cfg = replace(export_config.load(), user_refusal_limit=2, content_checks="advisory")
+    for _ in range(3):
+        refuse("content_refused")
+    export._check_refusal_budget(record(1), cfg)
+    refuse("not_found")
+    refuse("too_large")
+    with pytest.raises(QuotaExceededError):
+        export._check_refusal_budget(record(1), cfg)
+
+
+def test_check_columns_round_trip(sessions, db_engine):
+    """The columns of the migration: what the content checks did with the
+    file is written and read back."""
+    held = record(10)
+    held.decision = "pending_release"
+    held.content_check = "finding"
+    held.check_mode = "advisory"
+    held.check_finding = "too_much_text"
+    held.check_detail = "too much text in the file (strings)"
+    export._store_final(held)
+    with Session(db_engine) as session:
+        row = session.get(models.ExportRecord, held.export_id)
+        assert row.check_mode == "advisory"
+        assert row.check_finding == "too_much_text"
+        assert row.check_detail == "too much text in the file (strings)"
 
 
 def test_previous_export_lookup(sessions):

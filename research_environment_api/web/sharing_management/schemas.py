@@ -173,6 +173,7 @@ class ExportReviewView(ExportRequestView):
     object_generation = fields.Int(allow_none=True)
     crc32c = fields.Str(allow_none=True)
     md5_hash = fields.Str(allow_none=True)
+    check = fields.Dict(allow_none=True)
     check_summary = fields.Dict(allow_none=True)
     history = fields.Dict()
     reviewed_by = fields.Str(allow_none=True)

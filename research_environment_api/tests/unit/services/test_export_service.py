@@ -131,6 +131,9 @@ def env(mocker, mock_config, bucket, copies, monkeypatch):
     # These tests cover the checks and the link issued at once; the hold for
     # staff release is covered in test_export_release.py.
     monkeypatch.setenv("MODEL_EXPORT_RELEASE_MODE", "auto")
+    # Refusals on content are those of the enforced checks; the advisory and
+    # off modes are covered in test_export_content_checks.py.
+    monkeypatch.setenv("MODEL_EXPORT_CONTENT_CHECKS", "enforce")
     for name in (
         "MODEL_EXPORT_ALLOWED_EXTENSIONS",
         "MODEL_EXPORT_MAX_BYTES",
