@@ -228,8 +228,30 @@ def _is_active(project: GoogleProject) -> bool:
     return getattr(state, "name", str(state)) == ACTIVE
 
 
+def _sharing_folder() -> str:
+    """The configured sharing folder's resource name ("folders/<id>").
+
+    The same comparison the shared-bucket check uses, so a project is read
+    as a sharing project by both or by neither.
+    """
+    folder = str(app.config.sharing_folder_id or "").strip().removeprefix("folders/")
+    if not folder:
+        logger.error("The sharing folder setting holds no value")
+        raise WorkspacesNotConfiguredError
+    return f"folders/{folder}"
+
+
 def _get_google_project(project_id: str) -> Optional[GoogleProject]:
-    """One project, read by name: strongly consistent, unlike search."""
+    """One project, read by name: strongly consistent, unlike search.
+
+    An id that is not a plain project id would build another resource's
+    name, which Resource Manager refuses: nothing is read for it, so one
+    malformed id in the share table is skipped rather than ending the whole
+    listing (as in ownership._get_project).
+    """
+    if not project_id or "/" in project_id:
+        logger.warning("Skipping a project id that is not a project id")
+        return None
     try:
         return app.config.google_cloud_resource_client.get_project(
             name=f"projects/{project_id}"
@@ -238,7 +260,7 @@ def _get_google_project(project_id: str) -> Optional[GoogleProject]:
         return None
 
 
-def _list_projects_in_folder(folder_id) -> Iterable[GoogleProject]:
+def _list_projects_in_folder(folder: str) -> Iterable[GoogleProject]:
     """The active projects directly under a folder, in one listing call.
 
     Resource Manager's project *search* is eventually consistent: a project
@@ -248,19 +270,16 @@ def _list_projects_in_folder(folder_id) -> Iterable[GoogleProject]:
     labels are filtered here instead of in the query. Only the folder's
     direct children are listed, which is where the platform creates them.
 
-    A folder setting that holds no value would ask for "folders/", which
-    Resource Manager refuses; a failed or refused listing says nothing about
-    the caller. Neither is the request's fault, so neither is a 500.
+    The whole folder is read on every call. That is one call per request
+    today; a cache or a server-side filter is the answer if the folder grows
+    to a size where it is not.
+
+    A failed or refused listing says nothing about the caller, so it is not
+    the request's fault and not a 500.
     """
-    folder = str(folder_id or "").strip().removeprefix("folders/")
-    if not folder:
-        logger.error("The sharing folder setting holds no value")
-        raise WorkspacesNotConfiguredError
     try:
         projects = list(
-            app.config.google_cloud_resource_client.list_projects(
-                parent=f"folders/{folder}"
-            )
+            app.config.google_cloud_resource_client.list_projects(parent=folder)
         )
     except Exception as error:
         logger.warning("The folder listing failed: %s", type(error).__name__)
@@ -287,7 +306,7 @@ def _list_active_shared_google_projects(
         return []
     return [
         project
-        for project in _list_projects_in_folder(app.config.sharing_folder_id)
+        for project in _list_projects_in_folder(_sharing_folder())
         if _is_sharing_project(project)
         and same_identity(project.labels.get(OWNER_LABEL), user_email)
     ]
@@ -305,9 +324,21 @@ def get_active_shared_google_project(
     project_id: str,
 ) -> Optional[GoogleProject]:
     """The active sharing project of that id, or None when it is not one
-    (gone, being deleted, or never a sharing project)."""
+    (gone, being deleted, never a sharing project, or not in the configured
+    sharing folder).
+
+    The folder is required here as well as in the listing: this reads a
+    project named by a share row, so a project labelled data-sharing
+    somewhere else that the identity can see is not one of this
+    deployment's sharing projects.
+    """
     project = _get_google_project(project_id)
-    if project is None or not _is_active(project) or not _is_sharing_project(project):
+    if (
+        project is None
+        or not _is_active(project)
+        or not _is_sharing_project(project)
+        or project.parent != _sharing_folder()
+    ):
         return None
     return project
 

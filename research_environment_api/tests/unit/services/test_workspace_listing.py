@@ -161,6 +161,31 @@ class TestSingleSharingProject:
         resource_client.get_project.side_effect = getattr(google_exceptions, error)("x")
         assert services.get_active_shared_google_project("share-owner-1") is None
 
+    @pytest.mark.parametrize("parent", ["folders/999", "organizations/1", ""])
+    def test_a_labelled_project_outside_the_folder_is_not_one(
+        self, resource_client, parent
+    ):
+        """A project named by a share row is this deployment's sharing project
+        only inside the configured folder, as for a shared bucket."""
+        outside = project()
+        outside.parent = parent
+        resource_client.get_project.return_value = outside
+        assert services.get_active_shared_google_project("share-owner-1") is None
+
+    def test_a_folder_id_already_in_resource_form_still_matches(
+        self, resource_client, mock_config
+    ):
+        mock_config.sharing_folder_id = f"folders/{SHARING_FOLDER}"
+        resource_client.get_project.return_value = project()
+        assert services.get_active_shared_google_project("share-owner-1") is not None
+
+    @pytest.mark.parametrize("malformed", ["a/b", "projects/x", "/", "", None])
+    def test_a_project_id_that_is_not_one_is_skipped(self, resource_client, malformed):
+        """A malformed id would name another resource; nothing is read for it,
+        so one bad share row cannot end the whole listing."""
+        assert services.get_active_shared_google_project(malformed) is None
+        resource_client.get_project.assert_not_called()
+
 
 def test_a_share_of_a_deleted_project_is_skipped(
     resource_client, mocker, mock_db_session
@@ -198,3 +223,41 @@ def test_a_share_of_a_deleted_project_is_skipped(
         "share-owner-1",
         "share-owner-2",
     ]
+
+
+def test_a_share_row_with_a_malformed_project_id_is_skipped(
+    resource_client, mocker, mock_db_session
+):
+    """One unusable id in the share table leaves the rest of the listing
+    standing: it is not read, so it cannot end the request."""
+    mocker.patch.object(
+        services.monitoring_services, "list_active_workflows", return_value=[]
+    )
+    built = mocker.patch.object(
+        services,
+        "_build_shared_workspace_entity",
+        side_effect=lambda gcp_project, **kw: SimpleNamespace(
+            gcp_project_id=gcp_project.project_id
+        ),
+    )
+    query = mock_db_session.query.return_value.filter_by.return_value
+    query.distinct.return_value.all.return_value = [
+        SimpleNamespace(project_id="share/owner/3"),
+        SimpleNamespace(project_id="share-owner-2"),
+    ]
+    resource_client.list_projects.return_value = [project()]
+    resource_client.get_project.side_effect = lambda name: project("share-owner-2")
+
+    listed = services.list_active_shared_workspaces(
+        services.entities.SharedWorkspaceListQuery(email=OWNER)
+    )
+
+    assert [entity.gcp_project_id for entity in listed] == [
+        "share-owner-1",
+        "share-owner-2",
+    ]
+    # The malformed id was never read; only the usable one was.
+    assert [
+        call.kwargs["name"] for call in resource_client.get_project.call_args_list
+    ] == ["projects/share-owner-2"]
+    assert built.call_count == 2
