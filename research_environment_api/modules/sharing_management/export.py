@@ -59,6 +59,7 @@ from research_environment_api.modules.sharing_management import (
 )
 from research_environment_api.modules.sharing_management.enums import ExportDecision
 from research_environment_api.modules.sharing_management.exceptions import (
+    DependencyUnavailableError,
     ExportUnavailableError,
     FormatNotAllowedError,
     InsufficientPermissionsError,
@@ -777,9 +778,15 @@ def export_object(request: entities.ExportSharedBucketObject) -> dict:
         storage_client = app.config.google_cloud_storage_client
         try:
             bucket = storage_client.get_bucket(request.bucket_name)
+        except google_exceptions.NotFound:
+            raise NotFoundError("The bucket does not exist.")
         # A bucket this service cannot read is not one of its shared buckets,
-        # and the answer must not say whether the name exists.
-        except (google_exceptions.NotFound, google_exceptions.Forbidden):
+        # and the answer must not say whether the name exists. A 403 that is
+        # one of object storage's usage limits is not an answer about the
+        # bucket, and must not be charged to the user's refusal budget.
+        except google_exceptions.Forbidden as error:
+            if access.storage_usage_limit(error):
+                raise DependencyUnavailableError(detail="storage usage limit")
             raise NotFoundError("The bucket does not exist.")
         if not access.is_platform_shared_bucket(bucket):
             raise NotASharedBucketError(

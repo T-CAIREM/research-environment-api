@@ -629,6 +629,24 @@ def test_unreadable_bucket_is_not_found(api, shared_bucket, error):
     assert response.get_json()["error"] == "not_found"
 
 
+@pytest.mark.parametrize(
+    "reason", ["rateLimitExceeded", "userRateLimitExceeded", "storageQuotaExceeded"]
+)
+def test_a_storage_usage_limit_is_503_not_404(api, shared_bucket, reason):
+    """Object storage answers 403 for its usage limits as well as for access.
+    A usage limit is a dependency failure, not an answer about the bucket."""
+    from google.api_core import exceptions as google_exceptions
+
+    shared_bucket.storage.get_bucket.side_effect = google_exceptions.Forbidden(
+        "refused", errors=[{"reason": reason, "domain": "usageLimits"}]
+    )
+    response = api.get(CONTENT, headers=AUTH)
+    assert response.status_code == 503
+    assert response.get_json()["error"] == "dependency_unavailable"
+    # The diagnostic detail stays out of the answer.
+    assert "detail" not in response.get_json()
+
+
 def test_database_error_in_a_service_is_503(api, mocker, services_module):
     from sqlalchemy.exc import OperationalError
 

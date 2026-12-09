@@ -9,6 +9,7 @@ from research_environment_api.modules.sharing_management import (
 )
 from research_environment_api.modules.sharing_management.exceptions import (
     CannotShareWithOwnerError,
+    DependencyUnavailableError,
     InsufficientPermissionsError,
     NotASharedBucketError,
     NotFoundError,
@@ -45,10 +46,15 @@ def _get_bucket_or_not_found(bucket_name: str) -> GCPBucket:
     storage_client = app.config.google_cloud_storage_client
     try:
         return storage_client.get_bucket(bucket_name)
+    except google_exceptions.NotFound:
+        raise NotFoundError("The bucket does not exist.")
     # A bucket this service cannot read is not one of its shared buckets, and
     # the answer must not say whether the name exists: refused as not found.
-    # Forbidden covers PermissionDenied, which subclasses it.
-    except (google_exceptions.NotFound, google_exceptions.Forbidden):
+    # Forbidden covers PermissionDenied, which subclasses it; a 403 that is
+    # one of object storage's usage limits is not an answer about the bucket.
+    except google_exceptions.Forbidden as error:
+        if access.storage_usage_limit(error):
+            raise DependencyUnavailableError(detail="storage usage limit")
         raise NotFoundError("The bucket does not exist.")
 
 
@@ -358,10 +364,18 @@ def _specify_bucket_fusing_permissions(
     storage_client = app.config.google_cloud_storage_client
     try:
         bucket = storage_client.get_bucket(bucket_name)
-    # A bucket this service cannot find or cannot read is not one of its
+    # A bucket this service cannot find, or may not read, is not one of its
     # shared buckets: it is left out of the mounts rather than failing the
     # whole request. Forbidden covers PermissionDenied, which subclasses it.
-    except (google_exceptions.NotFound, google_exceptions.Forbidden):
+    except google_exceptions.NotFound:
+        logger.warning("Not mounting %s: the bucket does not exist", bucket_name)
+        return None
+    except google_exceptions.Forbidden as error:
+        # One of object storage's usage limits is not an answer about the
+        # bucket, so the request has to fail and be retried: a workbench
+        # started without a bucket that was asked for would not be noticed.
+        if access.storage_usage_limit(error):
+            raise DependencyUnavailableError(detail="storage usage limit")
         logger.warning("Not mounting %s: the bucket could not be read", bucket_name)
         return None
     if not access.is_platform_shared_bucket(bucket):

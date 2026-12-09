@@ -80,6 +80,44 @@ class BucketRole(StrEnum):
 WRITE_ROLES = frozenset({BucketRole.OWNER, BucketRole.READ_WRITE})
 
 
+# Object storage answers 403 for its own usage limits as well as for access:
+# a rate limit, a disabled account, a storage quota. Those say nothing about
+# the bucket, so a lookup must not report them as "the bucket does not
+# exist"; they are failures of a service the request needs. The reasons live
+# in the "usageLimits" domain of the error, which is also matched so that a
+# usage limit this list does not name is still not read as an answer.
+USAGE_LIMIT_REASONS = frozenset(
+    {
+        "rateLimitExceeded",
+        "userRateLimitExceeded",
+        "storageQuotaExceeded",
+        "accountDisabled",
+    }
+)
+USAGE_LIMIT_DOMAIN = "usageLimits"
+
+
+def storage_usage_limit(error) -> bool:
+    """True when a 403 from object storage is one of its usage limits rather
+    than an answer about access.
+
+    Read from the error's ``errors`` entries, which is where the storage
+    client keeps the JSON API's structured error array ("reason" and
+    "domain" per entry); the message text is never parsed. An error carrying
+    no entry is not a usage limit: the gRPC ``PermissionDenied`` carries
+    none, and a 403 that explains nothing is the access refusal these
+    lookups already answer as not found.
+    """
+    for entry in getattr(error, "errors", None) or ():
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("reason") in USAGE_LIMIT_REASONS:
+            return True
+        if entry.get("domain") == USAGE_LIMIT_DOMAIN:
+            return True
+    return False
+
+
 def user_member(email: str) -> str:
     return f"user:{email}"
 
