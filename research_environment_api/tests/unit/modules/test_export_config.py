@@ -185,6 +185,8 @@ class TestExtraEntries:
     ],
 )
 def test_release_mode(monkeypatch, value, mode):
+    # auto is only accepted with the content checks enforced (below).
+    monkeypatch.setenv("MODEL_EXPORT_CONTENT_CHECKS", "enforce")
     if value is None:
         monkeypatch.delenv("MODEL_EXPORT_RELEASE_MODE", raising=False)
     else:
@@ -199,6 +201,70 @@ def test_invalid_release_mode_turns_export_off(monkeypatch, value):
     monkeypatch.setenv("MODEL_EXPORT_RELEASE_MODE", value)
     with pytest.raises(export_config.ConfigurationError):
         export_config.load()
+
+
+@pytest.mark.parametrize(
+    "value, mode",
+    [
+        (None, "advisory"),
+        ("", "advisory"),
+        ("   ", "advisory"),
+        ("advisory", "advisory"),
+        ("ENFORCE", "enforce"),
+        (" enforce ", "enforce"),
+        ("Off", "off"),
+    ],
+)
+def test_content_checks(monkeypatch, value, mode):
+    if value is None:
+        monkeypatch.delenv("MODEL_EXPORT_CONTENT_CHECKS", raising=False)
+    else:
+        monkeypatch.setenv("MODEL_EXPORT_CONTENT_CHECKS", value)
+    cfg = export_config.load()
+    assert cfg.content_checks == mode
+    assert cfg.content_checks_enforced == (mode == "enforce")
+    assert cfg.content_checks_run == (mode != "off")
+
+
+@pytest.mark.parametrize(
+    "value", ["advise", "on", "true", "0", "enforced", "light", "advisory,off"]
+)
+def test_invalid_content_checks_turns_export_off(monkeypatch, value):
+    monkeypatch.setenv("MODEL_EXPORT_CONTENT_CHECKS", value)
+    with pytest.raises(export_config.ConfigurationError) as error:
+        export_config.load()
+    assert "MODEL_EXPORT_CONTENT_CHECKS" in str(error.value)
+
+
+@pytest.mark.parametrize("checks", [None, "", "advisory", "off", "OFF"])
+def test_checks_that_do_not_refuse_need_the_hold(monkeypatch, checks):
+    """Without the enforced checks and without the hold, nothing would judge
+    what a file holds: each setting is valid, the pair is not."""
+    monkeypatch.setenv("MODEL_EXPORT_RELEASE_MODE", "auto")
+    if checks is None:
+        monkeypatch.delenv("MODEL_EXPORT_CONTENT_CHECKS", raising=False)
+    else:
+        monkeypatch.setenv("MODEL_EXPORT_CONTENT_CHECKS", checks)
+    with pytest.raises(export_config.ConfigurationError) as error:
+        export_config.load()
+    assert "MODEL_EXPORT_CONTENT_CHECKS" in str(error.value)
+    assert "MODEL_EXPORT_RELEASE_MODE" in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "mode, checks",
+    [
+        ("auto", "enforce"),
+        ("hold_all", "enforce"),
+        ("hold_all", "advisory"),
+        ("hold_all", "off"),
+    ],
+)
+def test_the_pairs_that_load(monkeypatch, mode, checks):
+    monkeypatch.setenv("MODEL_EXPORT_RELEASE_MODE", mode)
+    monkeypatch.setenv("MODEL_EXPORT_CONTENT_CHECKS", checks)
+    cfg = export_config.load()
+    assert cfg.release_mode == mode and cfg.content_checks == checks
 
 
 def test_staff_list(monkeypatch):

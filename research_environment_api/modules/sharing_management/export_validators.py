@@ -177,8 +177,15 @@ DEFAULT_TEXT_BUDGETS = (
 
 
 class ContentCheck:
+    """What the content checks did with the file (the record's
+    ``content_check``). ``REFUSED`` only where they are enforced; ``FINDING``
+    is an outcome that would have refused but did not (advisory);
+    ``NOT_CHECKED`` is no check at all (off)."""
+
     PASSED = "passed"
     REFUSED = "refused"
+    FINDING = "finding"
+    NOT_CHECKED = "not_checked"
 
 
 @dataclass(frozen=True)

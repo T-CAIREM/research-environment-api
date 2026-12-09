@@ -18,6 +18,15 @@ Limits per window (MODEL_EXPORT_USER_LIMIT_WINDOW_SECONDS): volume and count
 of exports per user, volume per source bucket (optional), refused requests
 per user, and checks that did not finish per user.
 
+MODEL_EXPORT_CONTENT_CHECKS chooses what the checks of a file's content do.
+With ``advisory`` (the default) nothing about the file's content refuses a
+request: the request is refused only for a file type that is not accepted, a
+file over the size limit, a file that is not there, a bucket that is not a
+platform shared bucket, a caller without access, and the per-user limits.
+The checks' outcome is kept on the record for the staff member who reviews
+the request (export_findings); the requester is not told it. ``enforce``
+refuses on a finding; ``off`` runs no content check.
+
 A MODEL_EXPORT_* variable with a value its setting does not accept turns
 export off (export_unavailable) until it is corrected; the error is logged.
 """
@@ -42,6 +51,7 @@ from research_environment_api.modules.sharing_management import (
     access,
     entities,
     export_config,
+    export_findings,
     export_runner,
     export_slots,
     export_validators,
@@ -168,6 +178,9 @@ class _Record:
     reason: Optional[str] = None
     detail: Optional[str] = None
     content_check: Optional[str] = None
+    check_mode: Optional[str] = None
+    check_finding: Optional[str] = None
+    check_detail: Optional[str] = None
     export_bucket: Optional[str] = None
     export_object: Optional[str] = None
     export_generation: Optional[int] = None
@@ -193,6 +206,9 @@ class _Record:
         "reason",
         "detail",
         "content_check",
+        "check_mode",
+        "check_finding",
+        "check_detail",
         "export_bucket",
         "export_object",
         "export_generation",
@@ -232,6 +248,11 @@ COUNTED_REFUSALS = (
     "not_authorized",
     "not_a_shared_bucket",
 )
+# Refusals only the content checks produce: counted while they are enforced
+# and not otherwise, since no request can then be refused for one. The
+# signature-mismatch refusals that remain (an empty file, a stored content
+# encoding) are about the object, not its content, and stay counted.
+CONTENT_REFUSALS = ("content_refused",)
 # The failure budget counts checks that did not finish (ValidatorFailedError):
 # stored with this reason, answered to the user as not_checkable.
 VALIDATOR_FAILURE = ValidatorFailedError.record_reason
@@ -332,6 +353,14 @@ def _lock(session, key: str):
         )
 
 
+def counted_refusals(cfg) -> tuple:
+    """The refusals the budget counts: everything the request can still be
+    refused for."""
+    if cfg.content_checks_enforced:
+        return COUNTED_REFUSALS
+    return tuple(r for r in COUNTED_REFUSALS if r not in CONTENT_REFUSALS)
+
+
 def _check_refusal_budget(record: _Record, cfg):
     if cfg.user_refusal_limit <= 0:
         return
@@ -341,7 +370,7 @@ def _check_refusal_budget(record: _Record, cfg):
             .filter(
                 user_filter(record.user_email),
                 models.ExportRecord.decision == ExportDecision.REFUSED.value,
-                models.ExportRecord.reason.in_(COUNTED_REFUSALS),
+                models.ExportRecord.reason.in_(counted_refusals(cfg)),
                 models.ExportRecord.created_at >= _window_start(record, cfg),
             )
             .scalar()
@@ -356,8 +385,10 @@ def _check_refusal_budget(record: _Record, cfg):
 
 def _check_failure_budget(record: _Record, cfg):
     """Refuse while the user has ``validator_failure_limit`` checks in the
-    window that ran out of time or memory or ended without a result."""
-    if cfg.validator_failure_limit <= 0:
+    window that ran out of time or memory or ended without a result. Only
+    where the content checks are enforced: elsewhere a check that does not
+    finish refuses nothing, so there is nothing to count."""
+    if cfg.validator_failure_limit <= 0 or not cfg.content_checks_enforced:
         return
     with app.database_session() as session:
         failures, oldest = (
@@ -614,6 +645,9 @@ def _reissue(previous, record: _Record, cfg) -> Optional[dict]:
     record.decision = REISSUED
     record.format = previous.format
     record.content_check = previous.content_check
+    record.check_mode = previous.check_mode
+    record.check_finding = previous.check_finding
+    record.check_detail = previous.check_detail
     record.detail = f"repeat of {previous.id}"
     record.export_bucket = previous.export_bucket
     record.export_object = previous.export_object
@@ -668,6 +702,55 @@ def _copy_to_export_bucket(source_blob, record: _Record, cfg) -> object:
     if record.crc32c and destination.crc32c and destination.crc32c != record.crc32c:
         raise ExportUnavailableError(detail="copy checksum differs from the source")
     return destination
+
+
+def _run_content_check(record: _Record, blob, cfg):
+    """Run the checks of the file's content and keep their outcome on the
+    record.
+
+    Where they are enforced the refusal is raised, as before. Where they are
+    advisory nothing is refused: a pass, a finding, a file the checks cannot
+    read, a check that did not finish and a check that failed are all kept on
+    the record for the reviewer and the request goes on. ``off`` runs no
+    check. The bound on the check's time is the same in every mode."""
+    record.check_mode = cfg.content_checks
+    if not cfg.content_checks_run:
+        record.content_check = export_validators.ContentCheck.NOT_CHECKED
+        record.check_finding = export_findings.NOT_CHECKED
+        return
+    try:
+        result = export_runner.run_validator(
+            record.extension,
+            blob.size,
+            _read_range_for(blob, blob.generation),
+            export_config.validator_limits(cfg),
+            cfg.validator_memory_bytes,
+            cfg.validation_timeout_seconds,
+            isolate=cfg.validator_isolation,
+        )
+    except SharingError as error:
+        if cfg.content_checks_enforced or getattr(error, "code", None) == "not_found":
+            # not_found is the object changing under the check, not a finding.
+            raise
+        finding, detail = export_findings.finding_for(error)
+        record.content_check = export_validators.ContentCheck.FINDING
+        record.check_finding = finding
+        record.check_detail = (detail or "")[:500] or None
+        return
+    except Exception as error:
+        # The check path itself failed: the request still ends held, with
+        # "could not be checked" for the reviewer.
+        if cfg.content_checks_enforced:
+            raise
+        logger.exception("Export check failed for %s", record.export_id)
+        record.content_check = export_validators.ContentCheck.FINDING
+        record.check_finding = export_findings.NOT_CHECKABLE
+        record.check_detail = f"the check failed: {type(error).__name__}"
+        return
+    record.content_check = result.content_check
+    record.check_finding = export_findings.PASSED
+    if result.summary is not None:
+        record.check_summary = json.dumps(result.summary)
 
 
 def export_object(request: entities.ExportSharedBucketObject) -> dict:
@@ -785,18 +868,7 @@ def export_object(request: entities.ExportSharedBucketObject) -> dict:
                 )
 
                 return export_release.existing_payload(existing)
-            result = export_runner.run_validator(
-                record.extension,
-                blob.size,
-                _read_range_for(blob, blob.generation),
-                export_config.validator_limits(cfg),
-                cfg.validator_memory_bytes,
-                cfg.validation_timeout_seconds,
-                isolate=cfg.validator_isolation,
-            )
-        record.content_check = result.content_check
-        if result.summary is not None:
-            record.check_summary = json.dumps(result.summary)
+            _run_content_check(record, blob, cfg)
 
         if cfg.holds_for_release:
             # The audit copy of a held export is made by a background task;

@@ -33,7 +33,10 @@ class ExportRecord(Base):
     refused rows towards the refusal budget. ``user_key`` is the requester's
     identity key (identities.identity_key), the column every per-user lookup
     filters on; ``state_changed_at`` is when the record entered its current
-    ``decision``."""
+    ``decision``. ``check_mode``, ``check_finding`` and ``check_detail`` are
+    what the content checks did with the file (export_findings): with the
+    checks advisory, a finding is kept for the reviewer and refuses
+    nothing."""
 
     __local_tablename__ = "export_records"
 
@@ -58,6 +61,9 @@ class ExportRecord(Base):
     reason: Mapped[Optional[str]] = mapped_column(String(), nullable=True)
     detail: Mapped[Optional[str]] = mapped_column(String(), nullable=True)
     content_check: Mapped[Optional[str]] = mapped_column(String(), nullable=True)
+    check_mode: Mapped[Optional[str]] = mapped_column(String(), nullable=True)
+    check_finding: Mapped[Optional[str]] = mapped_column(String(), nullable=True)
+    check_detail: Mapped[Optional[str]] = mapped_column(String(), nullable=True)
     export_bucket: Mapped[Optional[str]] = mapped_column(String(), nullable=True)
     export_object: Mapped[Optional[str]] = mapped_column(String(), nullable=True)
     export_generation: Mapped[Optional[int]] = mapped_column(

@@ -58,6 +58,9 @@ def cfg(monkeypatch):
         validator_timeout_seconds=60,
         copy_allowance_seconds=600,
         release_mode="auto",
+        # The budgets below are those of the enforced checks; the advisory
+        # ones are in TestAdvisoryBudgets.
+        content_checks="enforce",
     )
 
 
@@ -166,6 +169,43 @@ class TestFailureBudget:
         for _ in range(3):
             store(decision="refused", reason="validation_failures_exceeded")
         export._check_failure_budget(record(), cfg)
+
+
+class TestAdvisoryBudgets:
+    """Where the content checks do not refuse, neither budget counts what
+    they would have refused; what can still be refused still counts.
+
+    These modes only load with exports held for release (test_export_config),
+    which is what ``light`` here is."""
+
+    @staticmethod
+    def light(cfg, mode):
+        return replace(cfg, content_checks=mode, release_mode="hold_all")
+
+    @pytest.mark.parametrize("mode", ["advisory", "off"])
+    def test_content_refusals_do_not_count(self, engine, cfg, mode):
+        light = self.light(cfg, mode)
+        for _ in range(5):
+            store(decision="refused", reason="content_refused")
+        export._check_refusal_budget(record(), light)
+        assert "content_refused" not in export.counted_refusals(light)
+
+    @pytest.mark.parametrize("mode", ["advisory", "off"])
+    @pytest.mark.parametrize(
+        "reason", ["format_not_allowed", "too_large", "not_found", "not_authorized"]
+    )
+    def test_other_refusals_still_count(self, engine, cfg, mode, reason):
+        light = self.light(cfg, mode)
+        store(decision="refused", reason=reason)
+        store(decision="refused", reason=reason)
+        with pytest.raises(QuotaExceededError):
+            export._check_refusal_budget(record(), light)
+
+    @pytest.mark.parametrize("mode", ["advisory", "off"])
+    def test_failure_budget_does_not_apply(self, engine, cfg, mode):
+        for _ in range(5):
+            store(decision="refused", reason=export.VALIDATOR_FAILURE)
+        export._check_failure_budget(record(), self.light(cfg, mode))
 
 
 class TestStalePending:

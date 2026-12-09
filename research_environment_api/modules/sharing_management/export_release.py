@@ -51,6 +51,7 @@ from research_environment_api.modules.sharing_management import (
     access,
     export,
     export_config,
+    export_findings,
     models,
 )
 from research_environment_api.modules.sharing_management.enums import (
@@ -249,6 +250,7 @@ def staff_view(session, row) -> dict:
             "object_generation": row.object_generation,
             "crc32c": row.crc32c,
             "md5_hash": row.md5_hash,
+            "check": export_findings.check_view(row),
             "check_summary": json.loads(row.check_summary)
             if row.check_summary
             else None,

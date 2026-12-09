@@ -358,6 +358,16 @@ REVIEW = dict(
     history={"pending_release": 1},
     actions=[],
     check_summary={"text_bytes": 1},
+    check={
+        "mode": "advisory",
+        "advisory": True,
+        "finding": "too_much_text",
+        "message": "The file carries more text than a model file of this type "
+        "usually does.",
+        "detail": "too much text in the file (strings)",
+        "runs_code_on_load": False,
+        "load_warning": None,
+    },
 )
 
 
@@ -374,6 +384,8 @@ def test_staff_routes(api, mocker, release_module):
     assert response.status_code == 200
     body = response.get_json()
     assert body["exports"][0]["user_email"] == "u@example.org"
+    # What the content checks found reaches the reviewer whole.
+    assert body["exports"][0]["check"] == REVIEW["check"]
     assert body["total"] == 7 and body["next_cursor"] == "c2"
     listing.assert_called_once_with("s@example.org", "released", 5, None)
 
