@@ -21,6 +21,12 @@ import sys
 SMALL = 64 * 1024
 
 
+def _skipped(name, error):
+    """A file an optional library or conversion did not produce. Printed so a
+    missing file is visible in the output of a run."""
+    print(f"skipped {name}: {type(error).__name__}: {error}", file=sys.stderr)
+
+
 def _out(root, kind, name):
     folder = os.path.join(root, kind)
     os.makedirs(folder, exist_ok=True)
@@ -236,8 +242,11 @@ def onnx_files(root):
                 dynamo=True,
                 external_data=False,
             )
-        except Exception:
-            pass
+        except Exception as error:
+            # Optional: the dynamo exporter needs onnxscript and does not
+            # support every build. Say so instead of leaving the file out
+            # silently.
+            _skipped("onnx_torch_dynamo.onnx", error)
     except ImportError:
         pass
     try:
@@ -277,8 +286,10 @@ def keras_files(root):
         converter = tf.lite.TFLiteConverter.from_keras_model(m)
         with open(_out(root, "model", "tfl_small.tflite"), "wb") as f:
             f.write(converter.convert())
-    except Exception:
-        pass
+    except Exception as error:
+        # Optional: the conversion needs TensorFlow and fails on some
+        # versions. Say so instead of leaving the file out silently.
+        _skipped("tfl_small.tflite", error)
     try:
         import h5py
 

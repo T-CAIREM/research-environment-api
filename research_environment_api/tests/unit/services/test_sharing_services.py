@@ -315,6 +315,82 @@ class TestListing:
             )
 
 
+@pytest.mark.parametrize("error", ["NotFound", "Forbidden", "PermissionDenied"])
+def test_bucket_lookup_refuses_as_not_found(storage, error):
+    """A bucket that does not exist and one this service cannot read get the
+    same answer: it must not say whether the name exists."""
+    storage.get_bucket.side_effect = getattr(google_exceptions, error)("x")
+    with pytest.raises(exceptions.NotFoundError) as refusal:
+        services._get_bucket_or_not_found("b")
+    assert refusal.value.message == "The bucket does not exist."
+    assert (refusal.value.code, refusal.value.status) == ("not_found", 404)
+
+
+def forbidden(reason=None, domain=None):
+    """A 403 carrying the structured error entry object storage sends."""
+    entry = {"message": "refused"}
+    if reason is not None:
+        entry["reason"] = reason
+    if domain is not None:
+        entry["domain"] = domain
+    return google_exceptions.Forbidden("refused", errors=[entry])
+
+
+USAGE_LIMITS = ["rateLimitExceeded", "userRateLimitExceeded", "accountDisabled"]
+
+
+class TestForbiddenIsNotAlwaysAboutAccess:
+    """Object storage answers 403 for its usage limits too. Those say nothing
+    about the bucket, so they must not be read as "it does not exist"."""
+
+    @pytest.mark.parametrize("reason", ["forbidden", "insufficientPermissions", None])
+    def test_an_access_refusal_is_not_a_usage_limit(self, reason):
+        assert access.storage_usage_limit(forbidden(reason, "global")) is False
+
+    @pytest.mark.parametrize("reason", USAGE_LIMITS + ["storageQuotaExceeded"])
+    def test_a_usage_limit_is_recognised_by_its_reason(self, reason):
+        assert access.storage_usage_limit(forbidden(reason, "usageLimits")) is True
+
+    def test_an_unknown_reason_in_the_usage_limit_domain_counts(self):
+        assert access.storage_usage_limit(forbidden("somethingNew", "usageLimits"))
+
+    def test_permission_denied_carries_no_entry_and_is_an_access_refusal(self):
+        assert (
+            access.storage_usage_limit(google_exceptions.PermissionDenied("x")) is False
+        )
+
+    @pytest.mark.parametrize("reason", USAGE_LIMITS)
+    def test_the_bucket_lookup_refuses_a_usage_limit_as_unavailable(
+        self, storage, reason
+    ):
+        storage.get_bucket.side_effect = forbidden(reason, "usageLimits")
+        with pytest.raises(exceptions.DependencyUnavailableError) as refusal:
+            services._get_bucket_or_not_found("b")
+        assert refusal.value.status == 503
+        assert refusal.value.code == "dependency_unavailable"
+
+    @pytest.mark.parametrize("reason", USAGE_LIMITS)
+    def test_a_usage_limit_does_not_quietly_drop_a_mount(self, env, reason):
+        """The workbench request has to fail: a workbench started without a
+        bucket the user asked for would not be noticed."""
+        env.get_bucket.side_effect = forbidden(reason, "usageLimits")
+        with pytest.raises(exceptions.DependencyUnavailableError):
+            services.specify_buckets_fusing_permissions(["b"], OWNER)
+
+    def test_an_access_refusal_still_drops_only_that_mount(self, env, bucket):
+        refused = forbidden("insufficientPermissions", "global")
+
+        def get_bucket(name):
+            if name == "other":
+                raise refused
+            return bucket
+
+        env.get_bucket.side_effect = get_bucket
+        assert services.specify_buckets_fusing_permissions(["b", "other"], OWNER) == {
+            "b": enums.BucketPermissions.READ_WRITE
+        }
+
+
 class TestWrites:
     @pytest.mark.parametrize("email", [OWNER, RW_SHAREE, LEGACY_RW_SHAREE])
     def test_writers_can_upload_create_and_delete(self, env, bucket, email, mocker):
@@ -609,6 +685,23 @@ class TestDetailAndMounts:
         assert services.specify_buckets_fusing_permissions(["b"], STRANGER) == {}
         project.return_value = sharing_project(parent="folders/1")
         assert services.specify_buckets_fusing_permissions(["b"], OWNER) == {}
+
+    @pytest.mark.parametrize("error", ["NotFound", "Forbidden", "PermissionDenied"])
+    def test_no_mount_for_a_bucket_that_cannot_be_read(self, env, bucket, error):
+        """A name this service cannot find or cannot read is left out of the
+        mounts; the other requested buckets are still mounted."""
+        refused = getattr(google_exceptions, error)("x")
+
+        def get_bucket(name):
+            if name == "other":
+                raise refused
+            return bucket
+
+        env.get_bucket.side_effect = get_bucket
+        assert services.specify_buckets_fusing_permissions(["b", "other"], OWNER) == {
+            "b": enums.BucketPermissions.READ_WRITE
+        }
+        assert services.specify_buckets_fusing_permissions(["other"], OWNER) == {}
 
     def test_list_accessible_buckets_in_project(self, env, bucket):
         unlabelled = FakeBucket(name="other", labels={}, bindings=standard_bindings())

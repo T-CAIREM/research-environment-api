@@ -125,6 +125,92 @@ class TestSchedulers:
         assert build_kwargs["writable"] is True
         assert build_kwargs["vm_image_family"] == "workbench-instances"
 
+    def test_create_jupyter_workbench_scheduler_drops_unreadable_bucket(
+        self, mocker, mock_db_session, mock_config
+    ):
+        """A requested shared bucket this service cannot read is left out of
+        the mounts; the workbench is still created with the remaining ones.
+
+        The mount lookup is not mocked here: the storage client is, so the
+        request runs through the real sharing service.
+        """
+        # Arrange
+        from google.api_core import exceptions as google_exceptions
+
+        from research_environment_api.modules.sharing_management import (
+            access,
+            enums as sharing_enums,
+        )
+        from research_environment_api.tests.helpers.fake_storage import (
+            OWNER,
+            SHARING_FOLDER,
+            FakeBucket,
+            sharing_project,
+            standard_bindings,
+        )
+
+        readable = FakeBucket(bindings=standard_bindings())
+
+        def get_bucket(name):
+            if name != "readable-bucket":
+                raise google_exceptions.Forbidden("denied")
+            return readable
+
+        storage = MagicMock()
+        storage.get_bucket.side_effect = get_bucket
+        mock_config.google_cloud_storage_client = storage
+        mock_config.sharing_folder_id = SHARING_FOLDER
+        mocker.patch.object(access, "_lookup_project", return_value=sharing_project())
+        mocker.patch.object(access, "has_active_share", return_value=False)
+
+        mocker.patch(
+            "research_environment_api.modules.workbench_management.services.get_available_zones",
+            return_value=["zone-a"],
+        )
+        mocker.patch(
+            "research_environment_api.modules.user_group_management.services.get_user_permissions",
+            return_value=[],
+        )
+        mock_create_build = mocker.patch(
+            "research_environment_api.background.builds.create_jupyter_workbench_build",
+            return_value=MagicMock(),
+        )
+        mocker.patch(
+            "research_environment_api.modules.monitoring_management.services.clear_quotas_cache"
+        )
+        mock_workflow_chain = MagicMock()
+        mocker.patch(
+            "research_environment_api.background.workflows.create_jupyter_workbench",
+            return_value=mock_workflow_chain,
+        )
+
+        request = entities.WorkbenchCreate(
+            workbench_type="jupyter",
+            workspace_project_id="p1",
+            region="us-central1",
+            machine_type="n1",
+            disk_size=100,
+            gpu_accelerator_type=None,
+            dataset_identifier="ds1",
+            user_email=OWNER,
+            bucket_name="b1",
+            sharing_bucket_identifiers=["readable-bucket", "unreadable-bucket"],
+            user_groups=[],
+            workspace_numeric_id="123",
+            memory=16.0,
+            cpu=4,
+        )
+
+        # Act
+        schedulers.create_jupyter_workbench(request)
+
+        # Assert
+        build_kwargs = mock_create_build.call_args.kwargs
+        assert build_kwargs["sharing_bucket_permission_dict"] == {
+            "readable-bucket": sharing_enums.BucketPermissions.READ_WRITE
+        }
+        mock_workflow_chain.assert_called_once()
+
     def test_destroy_jupyter_workbench_scheduler_replays_mount_settings(
         self, mocker, mock_db_session
     ):

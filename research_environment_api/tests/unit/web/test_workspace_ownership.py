@@ -18,6 +18,7 @@ SHARING_FOLDER = "222"
 OWNER = "owner@example.org"
 OTHER = "other@example.org"
 AUTH = {"Authorization": "Bearer t"}
+NOTIFICATION_ID = "0b7e6a0e-8a63-4a59-9f4e-2a8c2d3d9a11"
 
 
 def project(
@@ -713,6 +714,28 @@ class TestCollaboratorRoutes:
             == 404
         )
 
+    @pytest.mark.parametrize(
+        "body",
+        [
+            {"notification_id": NOTIFICATION_ID, "user_email": {"a": 1}},
+            {"notification_id": NOTIFICATION_ID, "user_email": [OWNER]},
+            {"notification_id": NOTIFICATION_ID, "user_email": 7},
+            {"notification_id": NOTIFICATION_ID, "user_email": "owner"},
+            {"notification_id": {"a": 1}, "user_email": OWNER},
+            {"notification_id": "not-a-uuid"},
+            {"user_email": OWNER},
+        ],
+    )
+    def test_mark_viewed_rejects_a_malformed_body(self, api, collab, body):
+        """The route loads its body through a schema like its siblings; the
+        app-wide handler in wsgi.py turns the failure into a 400."""
+        import marshmallow
+
+        collab["get_collaborator_record_workspace"].return_value = "ws-owner-1"
+        with pytest.raises(marshmallow.ValidationError):
+            api.post("/workbench/mark-notification-viewed", json=body, headers=AUTH)
+        collab["mark_notification_as_viewed"].assert_not_called()
+
 
 class TestCreationRecord:
     """The label decides by default; a missing or different creation record is
@@ -993,6 +1016,30 @@ class TestUsernameComparison:
         username in another domain does not own the workspace."""
         with pytest.raises(ownership.NotWorkspaceOwnerError):
             ownership.require_workspace_owner("ws-owner-1", "owner@other.example")
+
+    @pytest.mark.parametrize("mode", ["log", "enforce"])
+    def test_a_bare_username_owns_nothing(
+        self, projects, mocker, mock_db_session, monkeypatch, mode
+    ):
+        """The acting user is named by address. "owner" is the form the owner
+        label holds, and the creation record reduces to it as well, so a
+        request naming it would otherwise pass both factors."""
+        monkeypatch.setenv("WORKSPACE_OWNER_RECORD_MODE", mode)
+        mocker.patch.object(ownership, "_creation_record_state", RECORD_LOOKUP)
+        mock_db_session.query.return_value.filter.return_value = [
+            ("owner@example.org",)
+        ]
+        with pytest.raises(ownership.NotWorkspaceOwnerError):
+            ownership.require_workspace_owner("ws-owner-1", "owner")
+        with pytest.raises(ownership.NotWorkspaceOwnerError):
+            ownership.require_shared_workspace_owner("share-owner-1", "owner")
+
+    def test_a_bare_username_is_not_a_recorded_collaborator(self, mock_db_session):
+        mock_db_session.query.return_value.filter.return_value.all.return_value = [
+            ("owner@example.org",)
+        ]
+        assert COLLABORATOR_LOOKUP("ws-owner-1", "owner@example.org") is True
+        assert COLLABORATOR_LOOKUP("ws-owner-1", "owner") is False
 
     def test_empty_username_owns_nothing(self, projects):
         projects["ws-owner-1"].labels.pop("cloud_identity_username")

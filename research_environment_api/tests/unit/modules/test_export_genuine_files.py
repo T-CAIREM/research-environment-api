@@ -132,30 +132,39 @@ def _generators():
     return module
 
 
-@pytest.mark.parametrize(
-    "generator",
-    [
-        "torch_files",
-        "safetensors_files",
-        "sklearn_files",
-        "boosting_files",
-        "onnx_files",
-        "keras_files",
-        "gguf_files",
-    ],
-)
+# The files a generator writes with its own library alone, which the script
+# does not wrap in a handler. Asserting them keeps this job from passing on a
+# generator that wrote nothing: the script turns a failed export or conversion
+# of an optional file into a skip, and without this the test would simply
+# validate the empty folder. Files that need a second, optional library
+# (the boosting models, the TFLite and dynamo-exported ones) cannot be
+# required here, so a generator that writes only those has no minimum.
+REQUIRED_FILES = {
+    "torch_files": ("model/torch_state_dict.pt", "model/torch_scripted.pt"),
+    "safetensors_files": ("model/st_numpy.safetensors",),
+    "sklearn_files": ("model/skl_lr_p2.pkl", "model/jl_rf.joblib", "data/arr.pkl"),
+    "boosting_files": (),
+    "onnx_files": ("model/onnx_helper.onnx",),
+    "keras_files": ("model/k3_model.keras", "model/k3.weights.h5"),
+    "gguf_files": ("model/gguf_f32.gguf",),
+}
+
+
+@pytest.mark.parametrize("generator", sorted(REQUIRED_FILES))
 def test_generated_files(generator, tmp_path):
     module = _generators()
     try:
         getattr(module, generator)(str(tmp_path))
     except ImportError as error:
         pytest.skip(f"{error.name} not installed")
+    written = []
     for kind in ("model", "data"):
         folder = tmp_path / kind
         for path in sorted(folder.iterdir()) if folder.exists() else ():
             validator = v.validator_for(path.suffix)
             if validator is None:
                 continue
+            written.append(f"{kind}/{path.name}")
             reader = v.ObjectReader.from_bytes(path.read_bytes())
             if kind == "model":
                 assert validator.validate(reader, v.Limits()), path.name
@@ -168,3 +177,7 @@ def test_generated_files(generator, tmp_path):
                     "signature_mismatch",
                     "format_not_allowed",
                 ), (path.name, refusal.value.code)
+    # Names the job's log would otherwise not show.
+    print(f"{generator} wrote: {', '.join(written) or '(nothing)'}")
+    missing = [name for name in REQUIRED_FILES[generator] if name not in written]
+    assert not missing, missing

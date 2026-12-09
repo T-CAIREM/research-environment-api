@@ -45,6 +45,23 @@ def test_same_identity(mock_config, a, b, same):
     assert identities.same_identity(b, a) is same
 
 
+@pytest.mark.parametrize(
+    "value, key",
+    [
+        ("jane@example.org", "jane"),
+        (" Jane@Example.ORG ", "jane"),
+        ("jane@other.example", "jane@other.example"),
+        ("jane", ""),  # a label names nobody as the acting user
+        (" JANE ", ""),
+        ("@example.org", ""),
+        ("", ""),
+        (None, ""),
+    ],
+)
+def test_acting_identity_key(mock_config, value, key):
+    assert identities.acting_identity_key(value) == key
+
+
 def test_iam_member_identity():
     assert identities.iam_member_identity("user:jane@example.org") == "jane@example.org"
     assert identities.iam_member_identity("group:team@example.org") == ""

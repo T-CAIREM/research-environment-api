@@ -37,6 +37,7 @@ TEXT_IN_WEIGHTS = "text_in_weights"
 NOT_CHECKABLE = "not_checkable"
 CHECK_DID_NOT_FINISH = "check_did_not_finish"
 NOT_CHECKED = "not_checked"
+REFUSED_NOT_RECORDED = "refused_not_recorded"
 
 MESSAGES = {
     PASSED: "The checks found nothing unusual.",
@@ -51,6 +52,10 @@ MESSAGES = {
     NOT_CHECKABLE: "The file could not be checked.",
     CHECK_DID_NOT_FINISH: "The check did not finish.",
     NOT_CHECKED: "No content check ran.",
+    REFUSED_NOT_RECORDED: (
+        "The file was refused by the automatic check; which finding it was is "
+        "not recorded."
+    ),
 }
 
 # The reason a refusal carries (REFUSAL_REASONS) -> the finding code.
@@ -110,13 +115,19 @@ def load_warning(file_format: Optional[str]) -> Optional[str]:
 
 def _finding_of(row) -> Optional[str]:
     """The record's finding code. Records written before the content-check
-    modes existed carry none: their ``content_check`` says what happened."""
+    modes existed carry none: their ``content_check`` says what happened.
+
+    A refusal is not guessed. ``reason`` holds the refusal's *code*
+    (``content_refused``) rather than one of REFUSAL_REASONS, so for such a
+    record nothing says which finding it was: the reviewer is told that much
+    and no more. The record's own ``check_detail`` is shown beside it.
+    """
     if row.check_finding:
         return row.check_finding
     if row.content_check == ContentCheck.PASSED:
         return PASSED
     if row.content_check == ContentCheck.REFUSED:
-        return _BY_REASON.get(row.reason, LOOKS_LIKE_DATA)
+        return _BY_REASON.get(row.reason) or REFUSED_NOT_RECORDED
     if row.content_check == ContentCheck.NOT_CHECKED:
         return NOT_CHECKED
     return None
