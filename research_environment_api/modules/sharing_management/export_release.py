@@ -28,7 +28,10 @@ Every staff action, inspection link, link issued after release, expiry,
 re-queue, copy failure, unattached copy and unfinished check is a row in
 sharing_export_actions. Every state
 change is one log line with event ``model_export_release`` (transition,
-export id, project number).
+export id, project number). A link issued for a released request is one such
+line too (transition ``link_issued``, with the requester's identity key as
+the records hold it, the generation the link is for and when it expires); the
+link itself is never logged.
 """
 
 import base64
@@ -45,7 +48,7 @@ from sqlalchemy import and_, func, or_
 from sqlalchemy.exc import SQLAlchemyError
 
 from research_environment_api.modules.app import app
-from research_environment_api.modules.identities import same_identity
+from research_environment_api.modules.identities import identity_key, same_identity
 from research_environment_api.modules.logger import logger
 from research_environment_api.modules.sharing_management import (
     access,
@@ -874,6 +877,14 @@ def issue_link(export_id: str, user_email: str) -> dict:
         ExportAction.LINK.value,
         user_email,
         link_expires_at=expires_at,
+    )
+    emit(
+        "link_issued",
+        row.id,
+        row.project_number,
+        user_key=identity_key(user_email),
+        export_generation=row.export_generation,
+        link_expires_at=_iso(expires_at),
     )
     return {
         "state": RELEASED,

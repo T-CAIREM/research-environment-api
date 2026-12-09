@@ -243,6 +243,25 @@ class TestReview:
         again = export.export_object(request(OWNER, PATH))
         assert again["state"] == "released" and again["export_id"] == export_id
 
+    def test_issued_link_is_logged_without_the_link(
+        self, hold, bucket, engine, copies, caplog_events
+    ):
+        """One line per link, in the shape of every other state line: who
+        asked (the identity key the records hold), for which generation, and
+        until when. Never the URL or any part of its signature."""
+        export_id = held(bucket)["export_id"]
+        export_release.release(STAFF, export_id)
+        link = export_release.issue_link(export_id, OWNER)
+        line = [l for l in caplog_events if '"link_issued"' in l][-1]
+        event = json.loads(line)
+        assert event["event"] == "model_export_release"
+        assert event["export_id"] == export_id
+        assert event["user_key"] == OWNER.split("@")[0]
+        assert event["export_generation"] == next(iter(copies.values())).generation
+        assert event["link_expires_at"] == link["expires_at"]
+        assert OWNER not in line
+        assert link["signed_url"] not in line and "signed" not in line
+
     def test_self_release_is_refused(self, hold, bucket):
         export_id = held(bucket)["export_id"]
         with pytest.raises(exceptions.SelfReleaseError):
