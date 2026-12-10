@@ -10,6 +10,7 @@ from research_environment_api.background import enums, schedulers
 from research_environment_api.modules.app import app
 from research_environment_api.modules.identities import (
     acting_identity_key,
+    identity_key,
     same_identity,
 )
 from research_environment_api.modules.logger import logger
@@ -200,27 +201,94 @@ def list_active_shared_workspaces(
     return provisioned_workspaces + workspace_scaffoldings
 
 
-# Search is eventually consistent (see _list_projects_in_folder): the research
-# workspaces below are still searched for, so one created a moment ago can be
-# missing from the listing for a few minutes.
-def _filter_google_projects(filtering_query: str) -> Iterable[GoogleProject]:
-    return app.config.google_cloud_resource_client.search_projects(
-        query=filtering_query
-    ).projects
+def _owner_label_matches(project: GoogleProject, username: str) -> bool:
+    """Whether the project's owner label names ``username``.
+
+    The listing's own label term is not enough on its own, and never was.
+    Measured on both the search query this replaces and the hierarchy index
+    that replaces it, ``labels.<key>:<value>`` matches the label's whole
+    value and ignores case -- but a trailing ``*`` makes it a prefix match,
+    and ``*`` alone matches every label. A username reaches this code from a
+    request field that accepts ``*``, so the term alone would have listed
+    other owners' workspaces; the exact comparison here is what stops it.
+
+    ``same_identity`` compares two values that hold no "@" stripped,
+    lower-cased and whole, which is the term's behaviour minus the wildcard.
+    Neither side can hold an "@": a label value cannot, and the username is
+    the part of the caller's address before it, so the address rule of
+    ``same_identity`` is not reached and the same owners match as before.
+
+    An empty username names nobody and matches nothing, where the search
+    query was refused as malformed (and answered 500).
+    """
+    return same_identity(project.labels.get(OWNER_LABEL), username)
 
 
-def _list_active_google_projects(
-    username: str,
-) -> Iterable[GoogleProject]:
-    filtering_query = f"labels.cloud_identity_username:{username} lifecycleState:ACTIVE parent.id:{app.config.workbenches_parent_project_id}"
-    return _filter_google_projects(filtering_query)
+def _list_workspace_projects(label: Optional[tuple] = None) -> list:
+    """The active workspaces the configured folder holds directly.
+
+    Read from Resource Manager's hierarchy index, not from project search:
+    search is eventually consistent and did not return workspaces created in
+    the hours before, so a researcher's new workspace was missing from their
+    listing and they made another one.
+    ``library.google.resource_manager`` explains how the index is reached and
+    what it was measured to do; ``label`` is narrowed there, which is what
+    makes one page answer a folder of several hundred projects.
+
+    The conditions are applied again here, on the answer: the index's label
+    term ignores case and takes a trailing ``*`` as a prefix, it does not
+    filter the lifecycle state, and a filter that lost its parent restriction
+    would answer from the global index -- so what comes back is only trusted
+    for being ACTIVE, directly under this folder, and the caller's, after
+    being checked for it.
+
+    If the index cannot be read, the folder's own listing answers instead
+    (``_list_projects_in_folder``): slower, and a workspace minutes old may be
+    missing from neither -- it is the same hierarchy -- so it is a complete
+    answer, not a degraded one. Only when both fail is the request refused.
+    """
+    folder = _workspaces_folder()
+    try:
+        projects = app.config.google_cloud_resource_v1_client.list_projects_in_folder(
+            folder_id=folder.removeprefix("folders/"), label=label
+        )
+    except Exception as error:
+        logger.warning(
+            "The hierarchy-index listing failed (%s); listing the folder instead",
+            _listing_error_detail(error),
+        )
+        projects = _list_projects_in_folder(folder)
+        logger.info("Workspaces listed by folder")
+    else:
+        logger.info("Workspaces listed from the hierarchy index")
+    return [
+        project
+        for project in projects
+        if _is_active(project) and project.parent == folder
+    ]
+
+
+def _list_active_google_projects(username: str) -> Iterable[GoogleProject]:
+    """The caller's own workspaces. The owner label is narrowed in the listing
+    and compared exactly here (``_owner_label_matches``). A caller who names
+    no username owns nothing and is not worth a listing."""
+    if not identity_key(username):
+        return []
+    return [
+        project
+        for project in _list_workspace_projects(
+            label=(OWNER_LABEL, identity_key(username))
+        )
+        if _owner_label_matches(project, username)
+    ]
 
 
 def _list_all_active_google_projects() -> Iterable[GoogleProject]:
-    filtering_query = (
-        f"lifecycleState:ACTIVE parent.id:{app.config.workbenches_parent_project_id}"
-    )
-    return _filter_google_projects(filtering_query)
+    """Every active workspace in the configured folder, whoever owns it, for
+    the views that act on all of them. From the hierarchy for the same reason,
+    and here it decides what is acted on: a workspace a listing cannot see
+    keeps its workbenches running."""
+    return _list_workspace_projects()
 
 
 def _is_active(project: GoogleProject) -> bool:
@@ -228,17 +296,30 @@ def _is_active(project: GoogleProject) -> bool:
     return getattr(state, "name", str(state)) == ACTIVE
 
 
-def _sharing_folder() -> str:
-    """The configured sharing folder's resource name ("folders/<id>").
+def _configured_folder(folder_id, kind: str) -> str:
+    """A configured folder's resource name ("folders/<id>").
 
-    The same comparison the shared-bucket check uses, so a project is read
-    as a sharing project by both or by neither.
+    The setting may hold the bare id or the resource name; both give the same
+    name, which is the form the projects' ``parent`` is compared with. A
+    setting with no value is an operator's fault, not the caller's.
     """
-    folder = str(app.config.sharing_folder_id or "").strip().removeprefix("folders/")
+    folder = str(folder_id or "").strip().removeprefix("folders/")
     if not folder:
-        logger.error("The sharing folder setting holds no value")
+        logger.error("The %s folder setting holds no value", kind)
         raise WorkspacesNotConfiguredError
     return f"folders/{folder}"
+
+
+def _sharing_folder() -> str:
+    """The configured sharing folder, as the shared-bucket check reads it, so
+    a project is read as a sharing project by both or by neither."""
+    return _configured_folder(app.config.sharing_folder_id, "sharing")
+
+
+def _workspaces_folder() -> str:
+    """The configured workspaces folder, as the workspace ownership check
+    reads it for any value an operator would set."""
+    return _configured_folder(app.config.workbenches_parent_project_id, "workspaces")
 
 
 def _get_google_project(project_id: str) -> Optional[GoogleProject]:
@@ -260,19 +341,48 @@ def _get_google_project(project_id: str) -> Optional[GoogleProject]:
         return None
 
 
+# A listing failure that will not clear itself: a folder setting pointing
+# somewhere else, a grant that was revoked, a perimeter that changed. Logged
+# as an error rather than a warning, so a permanent fault is not read as an
+# outage; the request is still refused as retryable, because retrying later is
+# the only thing the caller can do with it.
+_PERMANENT_LISTING_ERRORS = (
+    google_exceptions.PermissionDenied,
+    google_exceptions.Unauthenticated,
+    google_exceptions.NotFound,
+    google_exceptions.InvalidArgument,
+)
+
+
+def _listing_error_detail(error) -> str:
+    """An error's class and, where it carries one, its numeric status.
+
+    Deliberately not the message or the reason text: a refused filter can
+    quote the filter back, and the filter names the user whose workspaces were
+    being listed.
+    """
+    detail = type(error).__name__
+    for attribute in ("code", "status_code"):
+        value = getattr(error, attribute, None)
+        if isinstance(value, int):
+            detail = f"{detail} {attribute}={value}"
+    return detail
+
+
 def _list_projects_in_folder(folder: str) -> Iterable[GoogleProject]:
     """The active projects directly under a folder, in one listing call.
 
     Resource Manager's project *search* is eventually consistent: a project
-    created a moment ago is not returned for minutes, so a workspace was
+    created a moment ago is not returned for hours, so a workspace was
     missing from its owner's listing right after it had been created. A list
     by parent folder is read from the hierarchy and has no such lag; the
-    labels are filtered here instead of in the query. Only the folder's
+    labels are filtered by the caller instead of in a query. Only the folder's
     direct children are listed, which is where the platform creates them.
 
-    The whole folder is read on every call. That is one call per request
-    today; a cache or a server-side filter is the answer if the folder grows
-    to a size where it is not.
+    The whole folder is read on every call, which is one call per request for
+    the sharing folder; the workspaces folder is large enough that it is
+    several, which is why it is read through the hierarchy index first
+    (``_list_workspace_projects``) and only falls back to here.
 
     A failed or refused listing says nothing about the caller, so it is not
     the request's fault and not a 500.
@@ -282,7 +392,11 @@ def _list_projects_in_folder(folder: str) -> Iterable[GoogleProject]:
             app.config.google_cloud_resource_client.list_projects(parent=folder)
         )
     except Exception as error:
-        logger.warning("The folder listing failed: %s", type(error).__name__)
+        detail = _listing_error_detail(error)
+        if isinstance(error, _PERMANENT_LISTING_ERRORS):
+            logger.error("The folder listing was refused: %s", detail)
+        else:
+            logger.warning("The folder listing failed: %s", detail)
         raise WorkspaceListUnavailableError
     return [project for project in projects if _is_active(project)]
 
@@ -310,14 +424,6 @@ def _list_active_shared_google_projects(
         if _is_sharing_project(project)
         and same_identity(project.labels.get(OWNER_LABEL), user_email)
     ]
-
-
-def get_active_google_project(
-    project_id: str,
-    username: str,
-) -> GoogleProject:
-    filtering_query = f"id:{project_id} labels.cloud_identity_username:{username} lifecycleState:ACTIVE"
-    return _filter_google_projects(filtering_query)[0]
 
 
 def get_active_shared_google_project(
