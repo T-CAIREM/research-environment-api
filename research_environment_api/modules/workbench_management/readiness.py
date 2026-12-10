@@ -58,9 +58,9 @@ a deploy:
 ``WORKBENCH_READINESS_SETTLE_SECONDS``
     How long after a machine's last start a health reading must have been
     taken before it is believed, and so also how long a workbench reports as
-    starting whatever its health says. Default 300: past both observed
-    settling times for most of a start, without making the common case wait
-    out the worst one.
+    starting whatever its health says. Default 360: just short of the longer
+    of the two observed settling times, so the first reading believed there
+    is the one taken once the service had stayed up.
 ``WORKBENCH_READINESS_WINDOW_SECONDS``
     How long after a machine's last start the check applies at all. Default
     900. Past it a workbench is reported as running whatever its health says.
@@ -98,7 +98,7 @@ READING_UP = "1"
 LAST_UPDATED_READING = "last_updated"
 
 OFF = "off"
-DEFAULT_SETTLE_SECONDS = 300
+DEFAULT_SETTLE_SECONDS = 360
 DEFAULT_WINDOW_SECONDS = 900
 DEFAULT_TIMEOUT_SECONDS = 5
 
