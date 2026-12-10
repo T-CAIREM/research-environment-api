@@ -1023,3 +1023,133 @@ class TestSettingsReadOnce:
         monkeypatch.setenv("MODEL_EXPORT_STAFF", STAFF)
         export_config.load()
         assert warning.call_count == 1
+
+
+class TestEveryFileType:
+    """MODEL_EXPORT_ALLOWED_EXTENSIONS=* with exports held for staff release:
+    a file of any type is accepted, one no checker covers is not checked, and
+    its record says so. It waits for a staff decision like any other."""
+
+    NOTES = "notes/notes.txt"
+    NO_EXTENSION = "notes/README"
+
+    @pytest.fixture(autouse=True)
+    def every_type(self, hold, monkeypatch):
+        # After hold, which clears the variable through env.
+        monkeypatch.setenv("MODEL_EXPORT_ALLOWED_EXTENSIONS", "*")
+
+    def notes(self, bucket, path=None, size=400):
+        path = path or self.NOTES
+        add(bucket, path, b"a line of plain text\n" * (size // 21 + 1))
+        return export.export_object(request(OWNER, path))
+
+    def test_a_type_without_a_checker_is_held_and_says_it_was_not_checked(
+        self, bucket, engine, copies
+    ):
+        result = self.notes(bucket)
+        assert result["state"] == "checking"
+        assert "signed_url" not in result
+        (row,) = rows(engine)
+        assert row.decision == "pending_release"
+        assert row.content_check == "not_checked"
+        assert row.check_finding == "no_checker_for_type"
+        assert row.check_mode == "enforce"
+        assert row.format is None
+        # The audit copy is made as for any other held request.
+        assert row.export_object == next(iter(copies)) and row.export_generation == 42
+        assert row.hold_expires_at is not None
+
+    def test_a_file_with_no_extension_is_held(self, bucket, engine):
+        self.notes(bucket, path=self.NO_EXTENSION)
+        (row,) = rows(engine)
+        assert row.extension == "" and row.decision == "pending_release"
+        assert row.check_finding == "no_checker_for_type"
+
+    def test_the_reviewer_is_told_the_judgement_is_theirs(self, bucket, engine):
+        export_id = self.notes(bucket)["export_id"]
+        view = export_release.staff_get(STAFF, export_id)
+        check = view["check"]
+        assert check["finding"] == "no_checker_for_type"
+        assert "no automatic check" in check["message"]
+        assert "reviewer" in check["message"]
+        assert check["runs_code_on_load"] is False
+        assert view["state"] == "pending_release"
+
+    def test_a_checked_type_is_unchanged(self, bucket, engine):
+        held(bucket)
+        (row,) = rows(engine)
+        assert row.content_check == "passed" and row.format == "safetensors"
+        assert row.check_finding == "passed"
+
+    def test_no_link_without_a_staff_decision(self, bucket, engine):
+        export_id = self.notes(bucket)["export_id"]
+        with pytest.raises(exceptions.ExportNotReleasedError) as error:
+            export_release.issue_link(export_id, OWNER)
+        assert error.value.extra["state"] == "pending_release"
+
+    def test_staff_release_then_link(self, bucket, engine, copies):
+        export_id = self.notes(bucket)["export_id"]
+        assert export_release.release(STAFF, export_id)["state"] == "released"
+        link = export_release.issue_link(export_id, OWNER)
+        assert link["signed_url"] == "https://storage.googleapis.com/signed"
+
+    def test_staff_denial_still_works(self, bucket, engine):
+        export_id = self.notes(bucket)["export_id"]
+        view = export_release.deny(STAFF, export_id, "policy", note="no")
+        assert view["state"] == "denied" and view["deny_reason"] == "policy"
+
+    def test_it_is_in_the_review_queue(self, bucket, engine):
+        self.notes(bucket)
+        queue = export_release.staff_list(STAFF, "pending_release")
+        assert queue["total"] == 1
+        assert queue["exports"][0]["check"]["finding"] == "no_checker_for_type"
+
+    def test_the_size_cap_still_applies(self, bucket, engine, monkeypatch):
+        monkeypatch.setenv("MODEL_EXPORT_MAX_BYTES_HELD", "10")
+        add(bucket, self.NOTES, b"a line of plain text\n" * 20)
+        with pytest.raises(exceptions.TooLargeError):
+            export.export_object(request(OWNER, self.NOTES))
+        assert [r.reason for r in rows(engine)] == ["too_large"]
+
+    def test_an_empty_file_is_still_refused(self, bucket, engine):
+        add(bucket, self.NOTES, b"")
+        with pytest.raises(exceptions.SignatureMismatchError):
+            export.export_object(request(OWNER, self.NOTES))
+
+    def test_the_pending_cap_still_applies(self, bucket, engine, monkeypatch):
+        monkeypatch.setenv("MODEL_EXPORT_MAX_PENDING_PER_USER", "1")
+        self.notes(bucket)
+        add(bucket, "notes/second.txt", b"a line of plain text\n" * 20)
+        with pytest.raises(exceptions.TooManyPendingError):
+            export.export_object(request(OWNER, "notes/second.txt"))
+
+    def test_a_repeat_returns_the_held_request(self, bucket, engine, copies):
+        first = self.notes(bucket)
+        again = self.notes(bucket)
+        assert again["export_id"] == first["export_id"]
+        assert again["code"] == "export_held"
+        assert len(rows(engine)) == 1 and len(copies) == 1
+
+    def test_the_unfinished_check_sweep_leaves_it_alone(self, bucket, engine):
+        """Its record carries a check outcome, so it is not taken for a
+        request that ended mid-check."""
+        self.notes(bucket)
+        assert export_release.sweep_unfinished_checks() == 0
+
+    def test_the_listing_offers_every_file(self, bucket):
+        assert export.quick_exportability("notes.txt", 10) == (True, None)
+        assert export.quick_exportability("README", 10) == (True, None)
+        assert export.quick_exportability("m.safetensors", 10) == (True, None)
+        assert export.quick_exportability("notes.txt", 0) == (
+            False,
+            "signature_mismatch",
+        )
+
+    def test_the_settings_say_every_type_is_accepted(self):
+        settings = export.export_settings()
+        assert settings["every_type_accepted"] is True
+        assert ".safetensors" in settings["checked_extensions"]
+        # The field a client that knows nothing of the new one reads: still
+        # only the checked types, so such a client offers nothing unchecked.
+        assert settings["allowed_extensions"] == settings["checked_extensions"]
+        assert "*" not in settings["allowed_extensions"]

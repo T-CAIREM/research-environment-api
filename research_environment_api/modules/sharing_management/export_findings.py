@@ -11,6 +11,11 @@ list; a reviewer view also carries whether the file's format runs code
 carried in the file when it is opened, which is a property of the format and
 not of the checks, and is therefore reported on its own so that no other
 finding can hide it from a reviewer who may open the file.
+
+NO_CHECKER_FOR_TYPE is the outcome for a file type no checker covers, which
+is accepted where every file type is configured (export_config.ANY_TYPE).
+Such a request is held for staff release like any other; nothing automatic
+has looked at the file.
 """
 
 from typing import Optional
@@ -37,6 +42,7 @@ TEXT_IN_WEIGHTS = "text_in_weights"
 NOT_CHECKABLE = "not_checkable"
 CHECK_DID_NOT_FINISH = "check_did_not_finish"
 NOT_CHECKED = "not_checked"
+NO_CHECKER_FOR_TYPE = "no_checker_for_type"
 REFUSED_NOT_RECORDED = "refused_not_recorded"
 
 MESSAGES = {
@@ -52,6 +58,10 @@ MESSAGES = {
     NOT_CHECKABLE: "The file could not be checked.",
     CHECK_DID_NOT_FINISH: "The check did not finish.",
     NOT_CHECKED: "No content check ran.",
+    NO_CHECKER_FOR_TYPE: (
+        "There is no automatic check for this file type, so nothing has looked "
+        "at the file and judging what it holds is the reviewer's alone."
+    ),
     REFUSED_NOT_RECORDED: (
         "The file was refused by the automatic check; which finding it was is "
         "not recorded."
@@ -136,7 +146,9 @@ def _finding_of(row) -> Optional[str]:
 def check_view(row) -> dict:
     """What the checks did with the file, for a reviewer. ``finding`` is None
     while a request is still being checked. ``runs_code_on_load`` is about the
-    format, so it is set whatever the checks found or did not find."""
+    format, so it is set whatever the checks found or did not find; a file
+    type no checker covers has no recognised format, so the field is false and
+    says nothing about the file either way."""
     finding = _finding_of(row)
     mode = row.check_mode or ContentChecks.ENFORCE.value
     return {

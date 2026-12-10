@@ -14,6 +14,14 @@ way although each value is valid on its own: content checks that do not
 refuse (MODEL_EXPORT_CONTENT_CHECKS=advisory or off) with exports not held
 for review (MODEL_EXPORT_RELEASE_MODE=auto) would leave nothing judging what
 a file holds.
+
+MODEL_EXPORT_ALLOWED_EXTENSIONS accepts the single entry ANY_TYPE (``*``)
+beside or instead of extensions: every file type is then acceptable,
+including a file whose name has no extension. One variable turns that on and
+off again, so it is one rollback switch. It takes effect only with exports
+held for staff release, since a file no checker covers must not be given a
+link that no person decided on; ``load`` warns when it is set without the
+hold.
 """
 
 import re
@@ -104,8 +112,16 @@ def _int(name: str, default: int) -> int:
     return _number(name, raw, 0 if name in ZERO_ALLOWED else 1)
 
 
+# MODEL_EXPORT_ALLOWED_EXTENSIONS entry that stands for every file type,
+# including a file whose name has no extension. It is not an extension: it
+# never matches a file name, it only widens what the list accepts.
+ANY_TYPE = "*"
+
+
 def normalise_extension(extension: str) -> str:
     extension = extension.strip().lower()
+    if extension == ANY_TYPE:
+        return extension
     if extension and not extension.startswith("."):
         extension = "." + extension
     return extension
@@ -168,6 +184,15 @@ class ExportConfig:
     def holds_for_release(self) -> bool:
         """Whether an export that passes the checks waits for staff release."""
         return self.release_mode != "auto"
+
+    @property
+    def every_type_allowed(self) -> bool:
+        """MODEL_EXPORT_ALLOWED_EXTENSIONS holds ANY_TYPE: every file type is
+        configured as acceptable, including a file with no extension. On its
+        own this only widens the list; a file type no checker covers is
+        accepted only where exports are held for staff release (see
+        ``export.accepts_every_type``)."""
+        return ANY_TYPE in self.configured_extensions
 
     @property
     def content_checks_enforced(self) -> bool:
@@ -314,6 +339,15 @@ def load() -> ExportConfig:
         _warn_once(
             "Model export holds every export for release and MODEL_EXPORT_STAFF "
             "is empty: nobody can release them."
+        )
+    if cfg.every_type_allowed and not cfg.holds_for_release:
+        _warn_once(
+            f"MODEL_EXPORT_ALLOWED_EXTENSIONS holds {ANY_TYPE!r} but "
+            f"MODEL_EXPORT_RELEASE_MODE={ReleaseMode.AUTO.value}: it has no "
+            f"effect, because a file type no checker covers is refused rather "
+            f"than given a link that no person decided on. Set "
+            f"MODEL_EXPORT_RELEASE_MODE={ReleaseMode.HOLD_ALL.value} to accept "
+            f"every file type."
         )
     return cfg
 
