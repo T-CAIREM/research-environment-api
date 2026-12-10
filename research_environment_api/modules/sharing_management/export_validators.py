@@ -4291,17 +4291,27 @@ class _XdrWalker:
     symbol names so that symbols written as references can be named. Every
     object's attributes are read: a data frame anywhere, or a list holding
     two or more equal-length vectors of at least ``limits.r_table_rows``
-    elements anywhere, refuses the file. A header read ahead is handed back
-    with ``flags=``."""
+    elements anywhere, refuses the file. Byte-compiled function bodies are
+    walked through, so the constants they carry are checked by the same
+    rules. A header read ahead is handed back with ``flags=``."""
 
     NILVALUE = 254
     REF = 255
     ALTREP = 238
+    BYTECODE = 21
+    BCREPDEF = 244
+    BCREPREF = 243
+    ATTRLANG = 240
+    ATTRLIST = 239
     NO_PAYLOAD = {253, 252, 251, 250, 242, 241, 254}
     PAIRLIST_TYPES = {2, 3, 5, 6, 17, 239, 240}
+    # Inside byte code a language cell is written as a bare type number
+    # rather than flags; these are the numbers that mark one.
+    BC_LANG_TYPES = {2, 6, ATTRLIST, ATTRLANG, BCREPREF, BCREPDEF}
     ATOMIC_WIDTH = {10: 4, 13: 4, 14: 8, 15: 16, 24: 1}
     ATOMIC_TYPES = {10, 13, 14, 15, 16, 24}
     MAX_REFS_KEPT = 100_000
+    MAX_DEPTH = 500
 
     def __init__(self, stream, limits: Limits, ledger: Ledger):
         self.stream = stream
@@ -4367,7 +4377,7 @@ class _XdrWalker:
 
     def item(self, depth: int = 0, flags: Optional[int] = None):
         """Read one item; return (type, attributes or None, length or None)."""
-        if depth > 500:
+        if depth > self.MAX_DEPTH:
             raise _Unsupported
         self._count()
         if flags is None:
@@ -4436,6 +4446,8 @@ class _XdrWalker:
             self.item(depth + 1)
         elif sxp == 23:
             self._ref_add(None)
+        elif sxp == self.BYTECODE:
+            self.bytecode(depth + 1)
         elif sxp == 25:
             pass
         else:
@@ -4452,6 +4464,63 @@ class _XdrWalker:
                     KEEPS_TRAINING_DATA,
                 )
         return sxp, attrs, n
+
+    def bytecode(self, depth):
+        """A byte-compiled body (BCODESXP): the size of its own reps table,
+        then the code and its constants. The reps table belongs to the byte
+        code alone and is kept apart from the reference table, exactly as
+        R's reader keeps them apart; whole items inside byte code are read
+        by ``item`` and so do extend the reference table, in R's order."""
+        if depth > self.MAX_DEPTH:
+            raise _Unsupported
+        self.int()
+        self.bytecode_body(depth)
+
+    def bytecode_body(self, depth):
+        """The code vector, then the constant pool. A constant is a whole
+        item unless its type marks byte code of its own or a language cell."""
+        if depth > self.MAX_DEPTH:
+            raise _Unsupported
+        self.item(depth + 1)
+        count = self.int()
+        if count < 0:
+            raise _Unsupported
+        for _ in range(count):
+            self._count()
+            kind = self.int()
+            if kind == self.BYTECODE:
+                self.bytecode_body(depth + 1)
+            elif kind in self.BC_LANG_TYPES:
+                self.bytecode_lang(kind, depth + 1)
+            else:
+                self.item(depth + 1)
+
+    def bytecode_lang(self, kind, depth):
+        """A language cell of a byte-code constant: ``kind`` is a bare type
+        number, not flags. ``BCREPREF`` names a cell written already and
+        carries only its index; ``BCREPDEF`` carries the index this cell
+        takes in the reps table and then its real type; ``ATTRLANG`` and
+        ``ATTRLIST`` are a call or a list whose attributes follow. The tag
+        is always a whole item, and so is anything that is not a cell. The
+        CDR is a cell again, so the chain is followed in a loop."""
+        if depth > self.MAX_DEPTH:
+            raise _Unsupported
+        while True:
+            self._count()
+            if kind == self.BCREPREF:
+                self.int()
+                return
+            if kind not in self.BC_LANG_TYPES:
+                self.item(depth + 1)
+                return
+            if kind == self.BCREPDEF:
+                self.int()
+                kind = self.int()
+            if kind in (self.ATTRLANG, self.ATTRLIST):
+                self.item(depth + 1)
+            self.item(depth + 1)
+            self.bytecode_lang(self.int(), depth + 1)
+            kind = self.int()
 
     def altrep(self, depth):
         names = self._altrep_info(depth)
