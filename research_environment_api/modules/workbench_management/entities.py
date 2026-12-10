@@ -55,6 +55,47 @@ WORKBENCH_ACTIVITY_TYPE_MAP = {
     BuildType.WORKBENCH_UPDATE: WorkbenchStatus.UPDATING,
 }
 
+# Stopping and starting are the two activities whose end state the machine
+# itself reports: once it is down a stop is over, and once it is up a start is.
+# For those, a machine already in the end state is taken as the answer, so an
+# activity still recorded as in progress -- one whose work finished without its
+# status being written back -- cannot hold a workbench on "Stopping" or
+# "Starting" for good. Every other activity keeps deciding the status on its
+# own, because the machine's state does not say whether it has finished.
+#
+# A machine that is still coming up (STAGING) has not finished its start: there
+# the activity keeps saying "Starting", so a workbench is never offered as
+# running in the moments before the readiness check can look at it.
+ACTIVITY_END_STATE = {
+    BuildType.WORKBENCH_STOP: ("TERMINATED",),
+    BuildType.WORKBENCH_START: ("RUNNING",),
+}
+
+
+def activity_finished_by_machine(build_type: BuildType, instance_status: str) -> bool:
+    """Whether the machine's state already shows this activity is done."""
+    return instance_status in ACTIVITY_END_STATE.get(build_type, ())
+
+
+def activities_still_deciding(
+    workflows_in_progress: Iterable[models.WorkbenchActivity],
+    instances: Iterable[ComputeEngineInstance],
+) -> List[models.WorkbenchActivity]:
+    """The activities that still decide their workbench's status.
+
+    An activity whose machine has already reached its end state is left out,
+    so a workbench it belongs to is read from its machine and from the
+    readiness check like any other.
+    """
+    status_by_name = {instance.name: instance.status for instance in instances}
+    return [
+        workflow
+        for workflow in workflows_in_progress
+        if not activity_finished_by_machine(
+            workflow.build_type, status_by_name.get(workflow.workbench_id, "")
+        )
+    ]
+
 
 RSTUDIO_STATUS_MAP = {
     "SERVING": WorkbenchStatus.RUNNING,
@@ -133,7 +174,10 @@ class Workbench:
         brand_name = metadata.get("brand_name")
         workflow_in_progress = next(
             filter(
-                lambda workflow: workflow.workbench_id == name,
+                lambda workflow: workflow.workbench_id == name
+                and not activity_finished_by_machine(
+                    workflow.build_type, instance.status
+                ),
                 workflows_in_progress,
             ),
             None,
