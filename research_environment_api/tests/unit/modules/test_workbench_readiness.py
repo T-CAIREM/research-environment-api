@@ -299,3 +299,23 @@ class TestSeveralWorkbenches:
 
         assert _starting(instances) == {"jupyter-new"}
         assert notebooks_client.get_instance.call_count == 1
+
+
+class TestAnInstanceThatCannotBeRead:
+    def test_an_instance_without_a_start_time_field_reports_running(
+        self, notebooks_client
+    ):
+        instance = _instance()
+        del instance.last_start_timestamp
+
+        assert _starting([instance]) == set()
+        notebooks_client.get_instance.assert_not_called()
+
+    def test_one_unreadable_instance_does_not_hide_the_others(self, notebooks_client):
+        unreadable = _instance(name="jupyter-wb-unreadable")
+        del unreadable.last_start_timestamp
+        just_started = _instance(
+            name="jupyter-wb-just-started", started_ago=timedelta(seconds=20)
+        )
+
+        assert _starting([unreadable, just_started]) == {"jupyter-wb-just-started"}

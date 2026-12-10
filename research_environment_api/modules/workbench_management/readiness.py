@@ -244,21 +244,42 @@ def starting_workbench_names(
 
     starting = set()
     for instance in instances:
-        if not _is_candidate(instance, workbench_ids_with_workflows):
-            continue
-        last_start = _instant(instance.last_start_timestamp)
-        if last_start is None:
-            # Nothing to measure the machine's age against.
-            continue
-        age = now - last_start
-        if age > window:
-            # Long up. Whatever its health says, it is not this check's to
-            # hold back.
-            continue
-        if age < settle:
-            # No reading could be believed yet, so there is nothing to ask.
-            starting.add(instance.name)
-            continue
-        if not _notebook_serving(project_id, instance, last_start, settle):
-            starting.add(instance.name)
+        try:
+            if _is_starting(
+                project_id, instance, workbench_ids_with_workflows, now, settle, window
+            ):
+                starting.add(instance.name)
+        except Exception as error:  # noqa: BLE001 - never break a listing
+            # An instance this check cannot read is reported as it always
+            # was. Nothing about one workbench may fail the whole listing.
+            logger.warning(
+                f"Could not tell whether a workbench is still starting: {error}. "
+                f"Reporting it as running."
+            )
     return starting
+
+
+def _is_starting(
+    project_id: str,
+    instance: ComputeEngineInstance,
+    workbench_ids_with_workflows: Container[str],
+    now: datetime,
+    settle: timedelta,
+    window: timedelta,
+) -> bool:
+    """Whether this one workbench is up but not serving yet."""
+    if not _is_candidate(instance, workbench_ids_with_workflows):
+        return False
+    last_start = _instant(instance.last_start_timestamp)
+    if last_start is None:
+        # Nothing to measure the machine's age against.
+        return False
+    age = now - last_start
+    if age > window:
+        # Long up. Whatever its health says, it is not this check's to hold
+        # back.
+        return False
+    if age < settle:
+        # No reading could be believed yet, so there is nothing to ask.
+        return True
+    return not _notebook_serving(project_id, instance, last_start, settle)
