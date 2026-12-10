@@ -58,6 +58,12 @@ class MockCredentials(AnonymousCredentials):
     def quota_project_id(self, value):
         self._quota_project_id = value
 
+    def with_scopes(self, scopes, default_scopes=None):
+        """As the service-account credentials these stand in for: a client
+        that asks for its own scopes gets credentials back, not an error."""
+        self._scopes = scopes
+        return self
+
 
 # Global mock instance to be used by fixtures
 mock_creds = MockCredentials(project_id="test-project-id")
