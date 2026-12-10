@@ -86,8 +86,31 @@ class TestListWorkbenches:
         notebooks_client.get_instance.assert_not_called()
 
     def test_the_check_is_off_for_a_workbench_with_a_workflow_in_progress(
+        self, notebooks_client, instances, mocker
+    ):
+        """A stop under way: its machine is still up, so the activity decides
+        and the notebook is not consulted."""
+        instances[0] = _instance()
+        instances[0].status = "RUNNING"
+        mocker.patch.object(
+            services, "_fetch_gce_instances_raw", return_value=instances
+        )
+        workflow = MagicMock()
+        workflow.workbench_id = "jupyter-wb-1"
+        workflow.workspace_id = PROJECT_ID
+        workflow.build_type = services.enums.BuildType.WORKBENCH_STOP
+
+        workbenches = list(services.list_workbenches(PROJECT_ID, [workflow]))
+
+        assert [w.status for w in workbenches] == [entities.WorkbenchStatus.STOPPING]
+        notebooks_client.get_instance.assert_not_called()
+
+    def test_a_start_its_machine_shows_as_done_is_checked_like_any_other(
         self, notebooks_client, instances
     ):
+        """A start still recorded as in progress on a machine that is already
+        up no longer decides anything: the notebook check does. Here the
+        machine has just started, so it is still reported as starting."""
         workflow = MagicMock()
         workflow.workbench_id = "jupyter-wb-1"
         workflow.workspace_id = PROJECT_ID
@@ -96,7 +119,44 @@ class TestListWorkbenches:
         workbenches = list(services.list_workbenches(PROJECT_ID, [workflow]))
 
         assert [w.status for w in workbenches] == [entities.WorkbenchStatus.STARTING]
+
+    def test_a_start_left_behind_does_not_report_starting_for_good(
+        self, notebooks_client, instances, mocker
+    ):
+        """The machine has been up for days, so whatever a start still
+        recorded as in progress says, the workbench is running."""
+        instances[0] = _instance(started_ago=timedelta(days=2))
+        mocker.patch.object(
+            services, "_fetch_gce_instances_raw", return_value=instances
+        )
+        workflow = MagicMock()
+        workflow.workbench_id = "jupyter-wb-1"
+        workflow.workspace_id = PROJECT_ID
+        workflow.build_type = services.enums.BuildType.WORKBENCH_START
+
+        workbenches = list(services.list_workbenches(PROJECT_ID, [workflow]))
+
+        assert [w.status for w in workbenches] == [entities.WorkbenchStatus.RUNNING]
         notebooks_client.get_instance.assert_not_called()
+
+    def test_a_stop_left_behind_does_not_report_stopping_for_good(
+        self, notebooks_client, instances, mocker
+    ):
+        """The machine is down, so a stop still recorded as in progress has
+        plainly finished: the workbench is stopped, not stopping."""
+        instances[0] = _instance()
+        instances[0].status = "TERMINATED"
+        mocker.patch.object(
+            services, "_fetch_gce_instances_raw", return_value=instances
+        )
+        workflow = MagicMock()
+        workflow.workbench_id = "jupyter-wb-1"
+        workflow.workspace_id = PROJECT_ID
+        workflow.build_type = services.enums.BuildType.WORKBENCH_STOP
+
+        workbenches = list(services.list_workbenches(PROJECT_ID, [workflow]))
+
+        assert [w.status for w in workbenches] == [entities.WorkbenchStatus.STOPPED]
 
 
 class TestGetComputeEngineWorkbench:

@@ -66,11 +66,16 @@ def list_workbenches(
     gce_instances = _fetch_gce_instances_raw(gcp_project_id)
 
     # Which of these workbenches are up but not yet answering. Costs nothing
-    # for a workbench that did not start in the last few minutes.
+    # for a workbench that did not start in the last few minutes. A workbench
+    # whose activity its machine already shows as done is checked like any
+    # other, so a status left behind cannot keep the check from running.
+    deciding_workflows = entities.activities_still_deciding(
+        workflows_in_progress, gce_instances
+    )
     starting_workbenches = readiness.starting_workbench_names(
         gcp_project_id,
         gce_instances,
-        {workflow.workbench_id for workflow in workflows_in_progress},
+        {workflow.workbench_id for workflow in deciding_workflows},
     )
 
     if not is_owner:
@@ -135,10 +140,13 @@ def get_compute_engine_workbench(
             f"'{gcp_project_id}'."
         )
     workflows_in_progress = monitoring_services.list_active_workflows(user_email)
+    deciding_workflows = entities.activities_still_deciding(
+        workflows_in_progress, [gce_instance]
+    )
     starting_workbenches = readiness.starting_workbench_names(
         gcp_project_id,
         [gce_instance],
-        {workflow.workbench_id for workflow in workflows_in_progress},
+        {workflow.workbench_id for workflow in deciding_workflows},
     )
     return entities.Workbench.from_gce_instance(
         gce_instance,

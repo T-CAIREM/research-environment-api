@@ -155,3 +155,92 @@ class TestWorkbenchNotebookStarting:
         )
 
         assert workbench.status == entities.WorkbenchStatus.STOPPED
+
+
+def _activity(build_type, workbench_id="jupyter-wb-1"):
+    activity = MagicMock()
+    activity.workbench_id = workbench_id
+    activity.build_type = build_type
+    return activity
+
+
+class TestActivityFinishedByMachine:
+    """A stop or a start whose machine has already reached the end state is
+    over, whatever its recorded status says. Otherwise an activity whose work
+    finished without its status being written back holds the workbench on
+    "Stopping" or "Starting" for good."""
+
+    def test_a_stop_whose_machine_is_down_reports_stopped(self):
+        instance = _gce_instance(BASE_METADATA)
+        instance.status = "TERMINATED"
+
+        workbench = entities.Workbench.from_gce_instance(
+            instance, [_activity(BuildType.WORKBENCH_STOP)]
+        )
+
+        assert workbench.status == entities.WorkbenchStatus.STOPPED
+
+    def test_a_start_whose_machine_is_up_reports_running(self):
+        workbench = entities.Workbench.from_gce_instance(
+            _gce_instance(BASE_METADATA), [_activity(BuildType.WORKBENCH_START)]
+        )
+
+        assert workbench.status == entities.WorkbenchStatus.RUNNING
+
+    def test_a_stop_still_under_way_reports_stopping(self):
+        workbench = entities.Workbench.from_gce_instance(
+            _gce_instance(BASE_METADATA), [_activity(BuildType.WORKBENCH_STOP)]
+        )
+
+        assert workbench.status == entities.WorkbenchStatus.STOPPING
+
+    def test_a_start_still_under_way_reports_starting(self):
+        instance = _gce_instance(BASE_METADATA)
+        instance.status = "TERMINATED"
+
+        workbench = entities.Workbench.from_gce_instance(
+            instance, [_activity(BuildType.WORKBENCH_START)]
+        )
+
+        assert workbench.status == entities.WorkbenchStatus.STARTING
+
+    def test_every_other_activity_still_decides_on_its_own(self):
+        """Nothing about the machine says whether these have finished."""
+        for build_type, expected in (
+            (BuildType.WORKBENCH_CREATION, entities.WorkbenchStatus.CREATING),
+            (BuildType.WORKBENCH_DESTROY, entities.WorkbenchStatus.DESTROYING),
+            (BuildType.WORKBENCH_UPDATE, entities.WorkbenchStatus.UPDATING),
+        ):
+            for machine_status in ("RUNNING", "TERMINATED"):
+                instance = _gce_instance(BASE_METADATA)
+                instance.status = machine_status
+
+                workbench = entities.Workbench.from_gce_instance(
+                    instance, [_activity(build_type)]
+                )
+
+                assert workbench.status == expected
+
+    def test_an_activity_for_another_workbench_is_still_ignored(self):
+        workbench = entities.Workbench.from_gce_instance(
+            _gce_instance(BASE_METADATA),
+            [_activity(BuildType.WORKBENCH_STOP, workbench_id="jupyter-wb-2")],
+        )
+
+        assert workbench.status == entities.WorkbenchStatus.RUNNING
+
+    def test_a_second_activity_still_decides_when_the_first_is_done(self):
+        """A stop that the machine shows as done does not mask a later
+        activity on the same workbench."""
+        instance = _gce_instance(BASE_METADATA)
+        instance.status = "TERMINATED"
+
+        workbench = entities.Workbench.from_gce_instance(
+            instance,
+            [
+                _activity(BuildType.WORKBENCH_STOP),
+                _activity(BuildType.WORKBENCH_START),
+            ],
+        )
+
+        assert workbench.status == entities.WorkbenchStatus.STARTING
