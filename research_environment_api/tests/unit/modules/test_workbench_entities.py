@@ -1,5 +1,6 @@
 from unittest.mock import MagicMock
 
+from research_environment_api.background.enums import BuildType
 from research_environment_api.modules.workbench_management import entities
 
 
@@ -112,3 +113,45 @@ class TestWorkbenchFromGceInstance:
         )
 
         assert workbench.writable is False
+
+
+class TestWorkbenchNotebookStarting:
+    """A machine that is up but whose notebook server is not answering yet is
+    reported as starting, so the portal offers no Open link while opening
+    would fail."""
+
+    def test_a_machine_that_is_up_defaults_to_running(self):
+        workbench = entities.Workbench.from_gce_instance(
+            _gce_instance(BASE_METADATA), []
+        )
+
+        assert workbench.status == entities.WorkbenchStatus.RUNNING
+
+    def test_a_notebook_server_not_answering_reports_starting(self):
+        workbench = entities.Workbench.from_gce_instance(
+            _gce_instance(BASE_METADATA), [], notebook_starting=True
+        )
+
+        assert workbench.status == entities.WorkbenchStatus.STARTING
+
+    def test_a_workflow_in_progress_still_decides(self):
+        """What is being done to a workbench outranks how its server reads."""
+        workflow = MagicMock()
+        workflow.workbench_id = "jupyter-wb-1"
+        workflow.build_type = BuildType.WORKBENCH_STOP
+
+        workbench = entities.Workbench.from_gce_instance(
+            _gce_instance(BASE_METADATA), [workflow], notebook_starting=True
+        )
+
+        assert workbench.status == entities.WorkbenchStatus.STOPPING
+
+    def test_a_machine_that_is_down_still_reports_stopped(self):
+        instance = _gce_instance(BASE_METADATA)
+        instance.status = "TERMINATED"
+
+        workbench = entities.Workbench.from_gce_instance(
+            instance, [], notebook_starting=True
+        )
+
+        assert workbench.status == entities.WorkbenchStatus.STOPPED

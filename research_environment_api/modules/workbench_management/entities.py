@@ -93,7 +93,19 @@ class Workbench:
         cls,
         instance: ComputeEngineInstance,
         workflows_in_progress: Iterable[models.WorkbenchActivity],
+        notebook_starting: bool = False,
     ):
+        """Build a workbench from its machine.
+
+        ``notebook_starting`` is the caller's finding that this workbench's
+        notebook server is not answering yet, from
+        ``workbench_management.readiness``. It turns a machine that is up into
+        the starting status, so the portal does not offer Open while opening
+        would fail. It is only ever a finding about a machine that is up and
+        has no workflow in progress, and both of those still decide the status
+        here, so the default keeps the behaviour this method had before the
+        readiness check existed.
+        """
         metadata = {item.key: item.value for item in instance.metadata.items}
 
         maybe_proxy_url: Optional[str] = (
@@ -131,6 +143,12 @@ class Workbench:
             if workflow_in_progress
             else GCE_STATUS_MAP[instance.status]
         )
+        if (
+            notebook_starting
+            and not workflow_in_progress
+            and status == WorkbenchStatus.RUNNING
+        ):
+            status = WorkbenchStatus.STARTING
         workbench_type = WorkbenchType(metadata.get("type"))
         # Assume a single disk atteched to the instance.
         disk_size = instance.disks[0].disk_size_gb

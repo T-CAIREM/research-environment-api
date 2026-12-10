@@ -2,7 +2,7 @@ import uuid
 import random
 import string
 from datetime import datetime, timedelta, timezone
-from typing import Iterable, Optional, Tuple, Union
+from typing import Container, Iterable, Optional, Tuple, Union
 
 from google.cloud.compute_v1.types.compute import Instance as ComputeEngineInstance
 import google.cloud.resourcemanager_v3
@@ -15,6 +15,7 @@ from research_environment_api.modules.identities import same_identity
 from research_environment_api.modules.workbench_management import (
     entities,
     models as workbench_models,
+    readiness,
 )
 from research_environment_api.modules.monitoring_management import (
     models,
@@ -64,9 +65,17 @@ def list_workbenches(
     # The caller (workspace management) will handle them with safe_google_service_call
     gce_instances = _fetch_gce_instances_raw(gcp_project_id)
 
+    # Which of these workbenches are up but not yet answering. Costs nothing
+    # for a workbench that did not start in the last few minutes.
+    starting_workbenches = readiness.starting_workbench_names(
+        gcp_project_id,
+        gce_instances,
+        {workflow.workbench_id for workflow in workflows_in_progress},
+    )
+
     if not is_owner:
         shared_workbench_entries = _get_shared_workbenches_for_project(
-            user_email, gcp_project_id, gce_instances
+            user_email, gcp_project_id, gce_instances, starting_workbenches
         )
         shared_workbenches = []
         if shared_workbench_entries:
@@ -77,7 +86,11 @@ def list_workbenches(
         return shared_workbenches
 
     provisioned_workbenches = [
-        entities.Workbench.from_gce_instance(instance, workflows_in_progress)
+        entities.Workbench.from_gce_instance(
+            instance,
+            workflows_in_progress,
+            instance.name in starting_workbenches,
+        )
         for instance in gce_instances
     ]
 
@@ -122,7 +135,16 @@ def get_compute_engine_workbench(
             f"'{gcp_project_id}'."
         )
     workflows_in_progress = monitoring_services.list_active_workflows(user_email)
-    return entities.Workbench.from_gce_instance(gce_instance, workflows_in_progress)
+    starting_workbenches = readiness.starting_workbench_names(
+        gcp_project_id,
+        [gce_instance],
+        {workflow.workbench_id for workflow in workflows_in_progress},
+    )
+    return entities.Workbench.from_gce_instance(
+        gce_instance,
+        workflows_in_progress,
+        gce_instance.name in starting_workbenches,
+    )
 
 
 def _fetch_gce_instances_raw(gcp_project_id: str) -> Iterable[ComputeEngineInstance]:
@@ -507,7 +529,10 @@ def clear_all_notifications(
 
 
 def _get_shared_workbenches_for_project(
-    email: str, gcp_project_id: str, gce_instances: Iterable[ComputeEngineInstance]
+    email: str,
+    gcp_project_id: str,
+    gce_instances: Iterable[ComputeEngineInstance],
+    starting_workbenches: Container[str] = frozenset(),
 ) -> list:
     username = email.split("@")[0]
 
@@ -531,7 +556,9 @@ def _get_shared_workbenches_for_project(
     for _, service_account_name in workbench_keys:
         try:
             for instance in gce_instances:
-                wb = entities.Workbench.from_gce_instance(instance, [])
+                wb = entities.Workbench.from_gce_instance(
+                    instance, [], instance.name in starting_workbenches
+                )
                 if (
                     wb.service_account_name == service_account_name
                     and not same_identity(wb.workbench_owner_username, username)
