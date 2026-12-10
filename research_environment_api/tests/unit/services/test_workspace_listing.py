@@ -380,6 +380,18 @@ class TestWorkspaceList:
         index_client.list_projects_in_folder.return_value = [workspace()]
         assert services._list_active_google_projects(named)
 
+    def test_the_listing_is_asked_for_the_label_as_it_is_stored(
+        self, index_client, resource_client
+    ):
+        """A label value is lower-case, so that is the form asked for: the
+        answer must not depend on the listing ignoring case."""
+        index_client.list_projects_in_folder.return_value = [workspace()]
+        assert services._list_active_google_projects(f"  {USERNAME.upper()} ")
+        assert index_client.list_projects_in_folder.call_args.kwargs["label"] == (
+            "cloud_identity_username",
+            USERNAME,
+        )
+
     def test_a_wildcard_username_cannot_list_another_owners_workspace(
         self, index_client, resource_client
     ):
@@ -460,6 +472,15 @@ class TestTheFallbackWhenTheIndexCannotBeRead:
         assert resource_client.list_projects.call_args.kwargs == {
             "parent": f"folders/{WORKSPACES_FOLDER}"
         }
+
+    def test_a_process_that_could_not_build_the_index_client_still_lists(
+        self, mock_config, resource_client
+    ):
+        mock_config.google_cloud_resource_v1_client = None
+        resource_client.list_projects.return_value = [workspace()]
+        assert [
+            p.project_id for p in services._list_active_google_projects(USERNAME)
+        ] == ["ws-owner-1"]
 
     def test_the_fallback_applies_the_same_conditions(
         self, index_client, resource_client

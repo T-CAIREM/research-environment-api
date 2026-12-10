@@ -144,9 +144,14 @@ class Config:
         )
         # Lists a folder's projects from Resource Manager's hierarchy index,
         # which the v3 client has no surface for (see the module's docstring).
-        self.google_cloud_resource_v1_client = ResourceManagerV1Client(
-            credentials=self.service_account_credentials
-        )
+        # Never a reason for the process not to start: without it the listing
+        # falls back to the folder's own listing.
+        try:
+            self.google_cloud_resource_v1_client = ResourceManagerV1Client(
+                credentials=self.service_account_credentials
+            )
+        except Exception:
+            self.google_cloud_resource_v1_client = None
         self.google_cloud_build_client = (
             google.cloud.devtools.cloudbuild.CloudBuildClient(
                 credentials=self.service_account_credentials

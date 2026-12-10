@@ -78,6 +78,7 @@ PAGE_SIZE = 1000
 # One listing happens inside a web request, so it cannot wait long, and it has
 # a fallback to go to.
 REQUEST_TIMEOUT_SECONDS = 10
+CONNECT_TIMEOUT_SECONDS = 3
 
 # A page token that never clears would loop; this is far above the number of
 # pages any configured folder can need.
@@ -212,7 +213,7 @@ class ResourceManagerV1Client:
             response = self._session.get(
                 PROJECTS_URL,
                 params=parameters,
-                timeout=REQUEST_TIMEOUT_SECONDS,
+                timeout=(CONNECT_TIMEOUT_SECONDS, REQUEST_TIMEOUT_SECONDS),
             )
         except Exception as error:
             raise ProjectListingError(type(error).__name__) from error

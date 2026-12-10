@@ -77,7 +77,10 @@ class TestTheRequest:
         call = client.session.get.call_args
         assert call.args == (resource_manager.PROJECTS_URL,)
         assert call.kwargs["params"]["pageSize"] == resource_manager.PAGE_SIZE
-        assert call.kwargs["timeout"] == resource_manager.REQUEST_TIMEOUT_SECONDS
+        assert call.kwargs["timeout"] == (
+            resource_manager.CONNECT_TIMEOUT_SECONDS,
+            resource_manager.REQUEST_TIMEOUT_SECONDS,
+        )
 
     def test_pages_are_followed_to_the_end(self, client):
         """The service pages over the folder's projects, not over the matches,

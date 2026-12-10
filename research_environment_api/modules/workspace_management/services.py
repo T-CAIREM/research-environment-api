@@ -276,7 +276,9 @@ def _list_active_google_projects(username: str) -> Iterable[GoogleProject]:
         return []
     return [
         project
-        for project in _list_workspace_projects(label=(OWNER_LABEL, username.strip()))
+        for project in _list_workspace_projects(
+            label=(OWNER_LABEL, identity_key(username))
+        )
         if _owner_label_matches(project, username)
     ]
 
