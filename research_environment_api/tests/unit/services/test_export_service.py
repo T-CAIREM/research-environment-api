@@ -442,6 +442,8 @@ class TestRecordsAndSettings:
         assert export.export_settings() == {
             "enabled": True,
             "allowed_extensions": [".onnx", ".pt"],
+            "checked_extensions": [".onnx", ".pt"],
+            "every_type_accepted": False,
             "max_bytes": 1000,
             "link_expiry_seconds": 60,
             "release_mode": "auto",
@@ -640,6 +642,60 @@ class TestConfiguration:
         settings = export.export_settings()
         assert settings["enabled"] is False
         assert settings["allowed_extensions"] == []
+        assert settings["checked_extensions"] == []
+        assert settings["every_type_accepted"] is False
+
+
+class TestEveryFileTypeWithoutTheHold:
+    """MODEL_EXPORT_ALLOWED_EXTENSIONS=* with links issued at once (the env
+    fixture's ``auto``). Fail closed: a file type no checker covers would
+    reach a link with nobody having judged it, so it is refused."""
+
+    @pytest.fixture(autouse=True)
+    def every_type(self, env, monkeypatch):
+        # After env, which clears the variable.
+        monkeypatch.setenv("MODEL_EXPORT_ALLOWED_EXTENSIONS", "*")
+
+    def test_a_type_without_a_checker_is_refused(self, env, bucket, records):
+        add(bucket, "notes/notes.txt", b"plain text\n" * 20)
+        error = refused(request(path="notes/notes.txt"), "format_not_allowed")
+        assert "not being reviewed" in error.message
+        record = records.stored[-1]
+        assert record.reason == "unchecked_type_no_hold"
+        assert record.format is None
+        assert ".txt" in record.detail
+
+    def test_a_file_with_no_extension_is_refused(self, env, bucket, records):
+        add(bucket, "notes/README", b"plain text\n" * 20)
+        refused(request(path="notes/README"), "format_not_allowed")
+        assert records.stored[-1].reason == "unchecked_type_no_hold"
+
+    def test_the_refusal_counts_against_the_budget(self):
+        """It is a refused file type, so the budget treats it as one."""
+        assert "unchecked_type_no_hold" in export.COUNTED_REFUSALS
+        enforced = MagicMock(content_checks_enforced=True)
+        assert "unchecked_type_no_hold" in export.counted_refusals(enforced)
+
+    def test_a_checked_type_is_unchanged(self, env, bucket, records, copies):
+        add(bucket, "models/model.safetensors", safetensors_bytes())
+        result = export.export_object(request())
+        assert result["format"] == "safetensors"
+        assert records.stored[-1].decision == "allowed"
+        assert records.stored[-1].content_check == "passed"
+
+    def test_the_listing_offers_only_the_checked_types(self, env):
+        assert export.quick_exportability("m.safetensors", 10) == (True, None)
+        assert export.quick_exportability("notes.txt", 10) == (
+            False,
+            "format_not_allowed",
+        )
+
+    def test_the_settings_do_not_say_every_type_is_accepted(self, env):
+        settings = export.export_settings()
+        assert settings["every_type_accepted"] is False
+        assert ".safetensors" in settings["checked_extensions"]
+        assert settings["allowed_extensions"] == settings["checked_extensions"]
+        assert "*" not in settings["allowed_extensions"]
 
 
 class FakeConnection:

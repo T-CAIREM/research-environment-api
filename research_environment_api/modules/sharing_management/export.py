@@ -27,6 +27,14 @@ The checks' outcome is kept on the record for the staff member who reviews
 the request (export_findings); the requester is not told it. ``enforce``
 refuses on a finding; ``off`` runs no content check.
 
+MODEL_EXPORT_ALLOWED_EXTENSIONS chooses which file types are accepted. Its
+``*`` entry (export_config.ANY_TYPE) accepts every type, a file with no
+extension included; a type no checker covers is then not checked, and its
+record says so for the reviewer (export_findings.NO_CHECKER_FOR_TYPE). That
+holds only while exports wait for staff release: with links issued at once,
+such a type is refused, since nothing would have judged the file
+(accepts_every_type).
+
 A MODEL_EXPORT_* variable with a value its setting does not accept turns
 export off (export_unavailable) until it is corrected; the error is logged.
 """
@@ -70,6 +78,7 @@ from research_environment_api.modules.sharing_management.exceptions import (
     SignatureMismatchError,
     TooLargeError,
     TooManyPendingError,
+    UncheckedTypeNotHeldError,
     ValidationFailuresExceededError,
     ValidatorFailedError,
 )
@@ -91,7 +100,18 @@ _warned_extensions: set = set()
 
 
 def effective_extensions(cfg: export_config.ExportConfig) -> list[str]:
-    """Configured extensions that have a validator, in configured order."""
+    """Extensions a checker covers: the configured ones that have a validator,
+    in configured order, or every extension the validators cover where every
+    file type is configured (export_config.ANY_TYPE, which is not itself an
+    extension and is left out)."""
+    if cfg.every_type_allowed:
+        return list(
+            dict.fromkeys(
+                extension
+                for validator in export_validators.VALIDATORS
+                for extension in validator.extensions
+            )
+        )
     result = []
     for extension in cfg.configured_extensions:
         if export_validators.validator_for(extension) is None:
@@ -104,6 +124,19 @@ def effective_extensions(cfg: export_config.ExportConfig) -> list[str]:
             continue
         result.append(extension)
     return result
+
+
+def accepts_every_type(cfg: export_config.ExportConfig) -> bool:
+    """Whether a file of any type is accepted, a type no checker covers
+    included.
+
+    Fail closed: that needs every file type configured
+    (export_config.ANY_TYPE) *and* exports held for staff release, because a
+    file nothing checked must not reach a link without a staff decision. With
+    exports released at once, a type no checker covers is refused
+    (UncheckedTypeNotHeldError) and export_config.load warns that ANY_TYPE has
+    no effect."""
+    return cfg.every_type_allowed and cfg.holds_for_release
 
 
 def extension_of(object_name: str) -> str:
@@ -129,8 +162,9 @@ def quick_exportability(object_name: str, size: Optional[int]):
         return False, ExportUnavailableError.code
     if not cfg.enabled:
         return False, ExportUnavailableError.code
-    if extension_of(object_name) not in effective_extensions(cfg):
-        return False, FormatNotAllowedError.code
+    if not accepts_every_type(cfg):
+        if extension_of(object_name) not in effective_extensions(cfg):
+            return False, FormatNotAllowedError.code
     if not size or size <= 0:
         return False, SignatureMismatchError.code
     if size > cfg.size_cap:
@@ -146,13 +180,23 @@ def export_settings() -> dict:
         return {
             "enabled": False,
             "allowed_extensions": [],
+            "checked_extensions": [],
+            "every_type_accepted": False,
             "max_bytes": 0,
             "link_expiry_seconds": 0,
             "release_mode": None,
         }
+    checked = effective_extensions(cfg)
     return {
         "enabled": cfg.enabled,
-        "allowed_extensions": effective_extensions(cfg),
+        # Kept as it has always been: the types a client that knows only this
+        # field may offer. It never widens, so such a client offers no file
+        # whose type nothing checked.
+        "allowed_extensions": checked,
+        # The types an automatic content check covers.
+        "checked_extensions": checked,
+        # Every file type is accepted, those no check covers included.
+        "every_type_accepted": accepts_every_type(cfg),
         "max_bytes": cfg.size_cap,
         "link_expiry_seconds": cfg.link_seconds,
         "release_mode": cfg.release_mode,
@@ -242,6 +286,9 @@ REISSUED = ExportDecision.REISSUED.value
 # The refusal budget counts findings about the request or the file.
 COUNTED_REFUSALS = (
     "format_not_allowed",
+    # A refused file type too: every file type is configured but exports are
+    # not held for release (UncheckedTypeNotHeldError).
+    UncheckedTypeNotHeldError.record_reason,
     "signature_mismatch",
     "content_refused",
     "too_large",
@@ -705,7 +752,7 @@ def _copy_to_export_bucket(source_blob, record: _Record, cfg) -> object:
     return destination
 
 
-def _run_content_check(record: _Record, blob, cfg):
+def _run_content_check(record: _Record, blob, cfg, validator):
     """Run the checks of the file's content and keep their outcome on the
     record.
 
@@ -713,8 +760,18 @@ def _run_content_check(record: _Record, blob, cfg):
     advisory nothing is refused: a pass, a finding, a file the checks cannot
     read, a check that did not finish and a check that failed are all kept on
     the record for the reviewer and the request goes on. ``off`` runs no
-    check. The bound on the check's time is the same in every mode."""
+    check. The bound on the check's time is the same in every mode.
+
+    ``validator`` is None for a file type no checker covers, which is accepted
+    only where every file type is configured and exports are held for staff
+    release (accepts_every_type). There is nothing to run, so the record says
+    so and the reviewer is told that the judgement is theirs alone; the
+    request is held like any other."""
     record.check_mode = cfg.content_checks
+    if validator is None:
+        record.content_check = export_validators.ContentCheck.NOT_CHECKED
+        record.check_finding = export_findings.NO_CHECKER_FOR_TYPE
+        return
     if not cfg.content_checks_run:
         record.content_check = export_validators.ContentCheck.NOT_CHECKED
         record.check_finding = export_findings.NOT_CHECKED
@@ -815,18 +872,30 @@ def export_object(request: entities.ExportSharedBucketObject) -> dict:
                 detail="generation differs from the listing",
             )
 
+        checked_extensions = effective_extensions(cfg)
         validator = (
             export_validators.validator_for(record.extension)
-            if record.extension in effective_extensions(cfg)
+            if record.extension in checked_extensions
             else None
         )
-        if validator is None:
-            allowed = ", ".join(effective_extensions(cfg))
+        if validator is None and not accepts_every_type(cfg):
+            if cfg.every_type_allowed:
+                # Configured to accept every type, but exports are not held:
+                # a file nothing checked would be given a link with no staff
+                # decision behind it.
+                raise UncheckedTypeNotHeldError(
+                    detail=(
+                        f"{record.extension or '(no extension)'} has no checker "
+                        f"and exports are not held for release"
+                    )
+                )
+            allowed = ", ".join(checked_extensions)
             raise FormatNotAllowedError(
-                f"Files of type {record.extension or '(none)'} cannot be exported. "
-                f"Accepted: {allowed}."
+                f"Files of type {record.extension or '(none)'} cannot be "
+                f"exported. Accepted: {allowed}."
             )
-        record.format = validator.name
+        # A file type no checker covers keeps no format: nothing identified it.
+        record.format = validator.name if validator is not None else None
         if not blob.size:
             raise SignatureMismatchError("The file is empty.", detail="empty file")
         if blob.size > cfg.size_cap:
@@ -877,7 +946,7 @@ def export_object(request: entities.ExportSharedBucketObject) -> dict:
                 )
 
                 return export_release.existing_payload(existing)
-            _run_content_check(record, blob, cfg)
+            _run_content_check(record, blob, cfg, validator)
 
         if cfg.holds_for_release:
             # The audit copy of a held export is made by a background task;

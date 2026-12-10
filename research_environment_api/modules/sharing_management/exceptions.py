@@ -67,6 +67,21 @@ class FormatNotAllowedError(SharingError):
     default_message = "This file type cannot be exported."
 
 
+class UncheckedTypeNotHeldError(FormatNotAllowedError):
+    """Every file type is configured but exports are not held for staff
+    release, so a file no checker covers would be given a link with nobody
+    having judged it. It is refused instead. The code is the one every refused
+    file type carries, so callers need no change; the record carries its own
+    reason, which tells this refusal apart from a type that is simply not on
+    the list."""
+
+    record_reason = "unchecked_type_no_hold"
+    default_message = (
+        "This file type cannot be exported: no automatic check covers it and "
+        "export requests are not being reviewed."
+    )
+
+
 class SignatureMismatchError(SharingError):
     code = "signature_mismatch"
     status = 422

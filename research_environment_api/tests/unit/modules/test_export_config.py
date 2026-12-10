@@ -289,3 +289,61 @@ def test_validation_fits_the_request_budget(monkeypatch):
     assert cfg.validation_timeout_seconds == 35
     monkeypatch.setenv("MODEL_EXPORT_VALIDATOR_TIMEOUT_SECONDS", "20")
     assert export_config.load().validation_timeout_seconds == 20
+
+
+class TestEveryFileType:
+    """MODEL_EXPORT_ALLOWED_EXTENSIONS and its ANY_TYPE entry."""
+
+    NAME = "MODEL_EXPORT_ALLOWED_EXTENSIONS"
+
+    def test_the_default_list_is_the_model_formats(self):
+        cfg = export_config.load()
+        assert cfg.every_type_allowed is False
+        assert cfg.configured_extensions == tuple(
+            export_config.normalise_extension(e)
+            for e in export_config.DEFAULT_ALLOWED_EXTENSIONS.split(",")
+        )
+
+    @pytest.mark.parametrize("value", ["*", " * ", "*,.pt", ".pt , *"])
+    def test_the_wildcard_is_recognised(self, monkeypatch, value):
+        monkeypatch.setenv(self.NAME, value)
+        cfg = export_config.load()
+        assert cfg.every_type_allowed is True
+        assert export_config.ANY_TYPE in cfg.configured_extensions
+
+    def test_the_wildcard_keeps_its_own_shape(self):
+        """No leading dot is added to it: it is not an extension."""
+        assert export_config.normalise_extension(" * ") == export_config.ANY_TYPE
+        assert export_config.normalise_extension("pt") == ".pt"
+
+    @pytest.mark.parametrize("value", [".pt,.onnx", "pt", ""])
+    def test_a_plain_list_is_not_the_wildcard(self, monkeypatch, value):
+        monkeypatch.setenv(self.NAME, value)
+        assert export_config.load().every_type_allowed is False
+
+    def test_the_hold_is_the_rollback_switch(self, monkeypatch):
+        """One variable turns it on; the hold decides whether it has effect."""
+        monkeypatch.setenv(self.NAME, "*")
+        monkeypatch.setenv("MODEL_EXPORT_RELEASE_MODE", "hold_all")
+        assert export_config.load().holds_for_release is True
+        monkeypatch.setenv(self.NAME, ".pt")
+        assert export_config.load().every_type_allowed is False
+
+    def test_without_the_hold_it_loads_and_warns(self, monkeypatch, caplog):
+        """Settings stay valid; the warning says the entry has no effect."""
+        monkeypatch.setenv(self.NAME, "*")
+        monkeypatch.setenv("MODEL_EXPORT_RELEASE_MODE", "auto")
+        monkeypatch.setenv("MODEL_EXPORT_CONTENT_CHECKS", "enforce")
+        monkeypatch.setattr(export_config, "_warned", set())
+        with caplog.at_level("WARNING"):
+            cfg = export_config.load()
+        assert cfg.every_type_allowed is True and cfg.holds_for_release is False
+        assert "no effect" in caplog.text and self.NAME in caplog.text
+
+    def test_with_the_hold_there_is_no_warning(self, monkeypatch, caplog):
+        monkeypatch.setenv(self.NAME, "*")
+        monkeypatch.setenv("MODEL_EXPORT_STAFF", "reviewer@example.org")
+        monkeypatch.setattr(export_config, "_warned", set())
+        with caplog.at_level("WARNING"):
+            export_config.load()
+        assert "no effect" not in caplog.text

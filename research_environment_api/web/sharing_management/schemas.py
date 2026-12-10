@@ -118,7 +118,17 @@ class ExportSharedBucketObjectResponse(Schema):
 
 class ExportSettings(Schema):
     enabled = fields.Bool(required=True)
+    # File types a client that knows only this field may offer: the types an
+    # automatic content check covers. Its meaning never widens.
     allowed_extensions = fields.List(fields.Str(), required=True)
+    # The same list under the name that says what it is. A client reading it
+    # can tell a file an automatic check covers from one it does not.
+    checked_extensions = fields.List(fields.Str(), required=True)
+    # Whether every file type is accepted, those no automatic check covers
+    # included. Such a file is held for a staff decision, never released on a
+    # check. A client that does not know this field offers only
+    # allowed_extensions, which is correct though narrower.
+    every_type_accepted = fields.Bool(required=True)
     max_bytes = fields.Int(required=True)
     link_expiry_seconds = fields.Int(required=True)
     release_mode = fields.Str(allow_none=True)
