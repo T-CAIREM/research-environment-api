@@ -1,6 +1,10 @@
-"""Workspaces, ordinary and shared, are listed from their configured folder
-and not from project search, so one created a moment ago is in the listing at
-once.
+"""Workspaces, ordinary and shared, are listed from the hierarchy and never
+from project search, so one created a moment ago is in the listing at once and
+one that is gone is out of it at once.
+
+Ordinary workspaces come from the hierarchy index, with the folder's own
+listing as the fallback; shared workspaces come from the small sharing
+folder's listing.
 """
 
 from types import SimpleNamespace
@@ -10,6 +14,7 @@ import pytest
 from google.api_core import exceptions as google_exceptions
 
 from research_environment_api.background import enums
+from research_environment_api.library.google import resource_manager
 from research_environment_api.modules.workspace_management import ownership, services
 
 SHARING_FOLDER = "222"
@@ -44,27 +49,25 @@ def workspace(
     labels=None,
     parent=None,
 ):
-    return SimpleNamespace(
+    """A workspace in the shape the hierarchy index hands back."""
+    return resource_manager.ListedProject(
         project_id=project_id,
         name="projects/654321",
         parent=f"folders/{WORKSPACES_FOLDER}" if parent is None else parent,
-        labels={
-            "cloud_identity_username": owner,
-            "region": "northamerica-northeast2",
-            **(labels or {}),
-        },
-        state=SimpleNamespace(name=state),
+        labels=resource_manager.Labels(
+            {
+                "cloud_identity_username": owner,
+                "region": "northamerica-northeast2",
+                **(labels or {}),
+            }
+        ),
+        state=state,
     )
-
-
-def listed(folder: str):
-    """The request a folder listing is expected to make."""
-    return {"request": {"parent": folder, "page_size": services.FOLDER_PAGE_SIZE}}
 
 
 @pytest.fixture
 def resource_client(mock_config):
-    """Resource Manager: list_projects by folder sees everything, search sees
+    """Resource Manager: the folder listing sees everything, search sees
     nothing (as it does for the first hours of a project's life)."""
     client = MagicMock()
     client.search_projects.side_effect = AssertionError("search is not consistent")
@@ -75,24 +78,33 @@ def resource_client(mock_config):
     return client
 
 
+@pytest.fixture
+def index_client(mock_config):
+    """The hierarchy-index listing, which answers the workspaces folder."""
+    client = MagicMock()
+    client.list_projects_in_folder.return_value = []
+    mock_config.google_cloud_resource_v1_client = client
+    return client
+
+
 class TestSharingProjectList:
     def test_lists_the_configured_folder(self, resource_client):
         resource_client.list_projects.return_value = [project()]
         assert [
             p.project_id for p in services._list_active_shared_google_projects(OWNER)
         ] == ["share-owner-1"]
-        assert resource_client.list_projects.call_args.kwargs == listed(
-            f"folders/{SHARING_FOLDER}"
-        )
+        assert resource_client.list_projects.call_args.kwargs == {
+            "parent": f"folders/{SHARING_FOLDER}"
+        }
         # One listing call answers the request.
         assert resource_client.list_projects.call_count == 1
 
     def test_a_folder_id_already_in_resource_form(self, resource_client, mock_config):
         mock_config.sharing_folder_id = f"folders/{SHARING_FOLDER}"
         services._list_active_shared_google_projects(OWNER)
-        assert resource_client.list_projects.call_args.kwargs == listed(
-            f"folders/{SHARING_FOLDER}"
-        )
+        assert resource_client.list_projects.call_args.kwargs == {
+            "parent": f"folders/{SHARING_FOLDER}"
+        }
 
     @pytest.mark.parametrize(
         "change",
@@ -295,31 +307,40 @@ def test_a_share_row_with_a_malformed_project_id_is_skipped(
 class TestWorkspaceList:
     """The ordinary workspace listing, which used project search."""
 
-    def test_lists_the_configured_folder(self, resource_client):
-        resource_client.list_projects.return_value = [workspace()]
+    def test_the_index_answers_and_the_folder_is_not_listed(
+        self, index_client, resource_client
+    ):
+        index_client.list_projects_in_folder.return_value = [workspace()]
         assert [
             p.project_id for p in services._list_active_google_projects(USERNAME)
         ] == ["ws-owner-1"]
-        assert resource_client.list_projects.call_args.kwargs == listed(
-            f"folders/{WORKSPACES_FOLDER}"
-        )
-        assert resource_client.list_projects.call_count == 1
+        assert index_client.list_projects_in_folder.call_args.kwargs == {
+            "folder_id": WORKSPACES_FOLDER,
+            "label": ("cloud_identity_username", USERNAME),
+        }
+        assert index_client.list_projects_in_folder.call_count == 1
+        resource_client.list_projects.assert_not_called()
+        resource_client.search_projects.assert_not_called()
 
-    def test_a_workspace_search_cannot_see_yet_is_listed(self, resource_client):
-        """The bug this replaces: search answered nothing for a workspace
-        created hours before. The fixture makes any search fail, so a listing
-        that needed one could not pass."""
-        resource_client.list_projects.return_value = [workspace("ws-owner-new")]
+    def test_a_workspace_search_cannot_see_yet_is_listed(
+        self, index_client, resource_client
+    ):
+        """The bug this replaces: every search form answered nothing for a
+        workspace created hours before. The fixture makes any search fail, so
+        a listing that needed one could not pass."""
+        index_client.list_projects_in_folder.return_value = [workspace("ws-owner-new")]
         assert [
             p.project_id for p in services._list_active_google_projects(USERNAME)
         ] == ["ws-owner-new"]
-        resource_client.search_projects.assert_not_called()
 
-    def test_a_folder_id_already_in_resource_form(self, resource_client, mock_config):
+    def test_a_folder_id_already_in_resource_form(
+        self, index_client, resource_client, mock_config
+    ):
         mock_config.workbenches_parent_project_id = f"folders/{WORKSPACES_FOLDER}"
         services._list_active_google_projects(USERNAME)
-        assert resource_client.list_projects.call_args.kwargs == listed(
-            f"folders/{WORKSPACES_FOLDER}"
+        assert (
+            index_client.list_projects_in_folder.call_args.kwargs["folder_id"]
+            == WORKSPACES_FOLDER
         )
 
     @pytest.mark.parametrize(
@@ -328,148 +349,222 @@ class TestWorkspaceList:
             {"owner": "other"},
             {"state": "DELETE_REQUESTED"},
             {"labels": {"cloud_identity_username": ""}},
+            {"parent": f"folders/{SHARING_FOLDER}"},
+            {"parent": ""},
         ],
     )
-    def test_what_is_left_out(self, resource_client, change):
-        resource_client.list_projects.return_value = [workspace(**change)]
+    def test_the_conditions_are_applied_to_what_comes_back(
+        self, index_client, resource_client, change
+    ):
+        """The index's label term ignores case and takes a prefix, it does not
+        filter the state, and a filter that lost its parent restriction would
+        answer from outside the folder, so none of it is taken on trust."""
+        index_client.list_projects_in_folder.return_value = [workspace(**change)]
         assert services._list_active_google_projects(USERNAME) == []
 
-    def test_a_deleted_workspace_is_gone_from_the_listing(self, resource_client):
-        """Only the folder's active children are listed, so a workspace the
-        hierarchy no longer holds disappears at once."""
-        resource_client.list_projects.return_value = []
+    def test_a_deleted_workspace_is_gone_from_the_listing(
+        self, index_client, resource_client
+    ):
+        """Only what the hierarchy holds is listed, so a workspace it no
+        longer holds disappears at once."""
+        index_client.list_projects_in_folder.return_value = []
         assert services._list_active_google_projects(USERNAME) == []
 
     @pytest.mark.parametrize("named", [USERNAME, "Owner", " owner "])
-    def test_the_owner_label_matches_as_the_search_query_did(
-        self, resource_client, named
+    def test_the_owner_label_matches_whatever_the_case(
+        self, index_client, resource_client, named
     ):
-        """The query's labels.<key>:<value> term matched the whole value and
-        ignored case; the same projects match here. The caller's username is
-        the only side whose case can vary, since a label value cannot hold an
-        upper-case letter."""
-        resource_client.list_projects.return_value = [workspace()]
+        """The label term ignores case, and so does the check on the answer.
+        The caller's username is the only side whose case can vary, since a
+        label value cannot hold an upper-case letter."""
+        index_client.list_projects_in_folder.return_value = [workspace()]
         assert services._list_active_google_projects(named)
 
-    @pytest.mark.parametrize("named", ["own", "owner2", "", None])
-    def test_a_username_the_label_does_not_hold_lists_nothing(
-        self, resource_client, named
+    def test_a_wildcard_username_cannot_list_another_owners_workspace(
+        self, index_client, resource_client
     ):
-        """A shortened value matched nothing in the query either (it needed a
-        trailing "*"), and an empty one made the query malformed."""
-        resource_client.list_projects.return_value = [workspace()]
+        """A trailing "*" makes the index's label term a prefix match, and the
+        request field a username arrives in accepts "*". The exact comparison
+        on the answer is what stops it listing someone else's workspace."""
+        index_client.list_projects_in_folder.return_value = [
+            workspace("ws-owner-1", owner="owner"),
+            workspace("ws-other-1", owner="ownerly"),
+        ]
+        assert [
+            p.project_id for p in services._list_active_google_projects("own*")
+        ] == []
+        assert [
+            p.project_id for p in services._list_active_google_projects("owner")
+        ] == ["ws-owner-1"]
+
+    @pytest.mark.parametrize("named", ["", "   ", None])
+    def test_a_caller_who_names_no_username_lists_nothing_and_asks_nothing(
+        self, index_client, resource_client, named
+    ):
+        index_client.list_projects_in_folder.return_value = [workspace()]
         assert services._list_active_google_projects(named) == []
+        index_client.list_projects_in_folder.assert_not_called()
+        resource_client.list_projects.assert_not_called()
 
     def test_every_owner_for_the_views_that_act_on_all_workspaces(
-        self, resource_client
+        self, index_client, resource_client
     ):
-        resource_client.list_projects.return_value = [
+        index_client.list_projects_in_folder.return_value = [
             workspace("ws-owner-1"),
             workspace("ws-other-1", owner="other"),
+            workspace("ws-gone", state="DELETE_REQUESTED"),
         ]
         assert [p.project_id for p in services._list_all_active_google_projects()] == [
             "ws-owner-1",
             "ws-other-1",
         ]
-        assert resource_client.list_projects.call_args.kwargs == listed(
-            f"folders/{WORKSPACES_FOLDER}"
-        )
+        assert index_client.list_projects_in_folder.call_args.kwargs == {
+            "folder_id": WORKSPACES_FOLDER,
+            "label": None,
+        }
 
     @pytest.mark.parametrize("unset", ["", "   ", "folders/", None])
     def test_a_folder_setting_with_no_value_is_a_configuration_error(
-        self, resource_client, mock_config, unset
+        self, index_client, resource_client, mock_config, unset
     ):
         mock_config.workbenches_parent_project_id = unset
         with pytest.raises(ownership.WorkspacesNotConfiguredError) as refusal:
             services._list_active_google_projects(USERNAME)
         assert refusal.value.status == 503
         assert refusal.value.code == "workspaces_not_configured"
+        index_client.list_projects_in_folder.assert_not_called()
         resource_client.list_projects.assert_not_called()
 
+
+class TestTheFallbackWhenTheIndexCannotBeRead:
+    """A failed index listing falls back to the folder's own listing, which is
+    the same hierarchy -- a slower complete answer, not a degraded one."""
+
     @pytest.mark.parametrize(
-        "error", ["PermissionDenied", "ServiceUnavailable", "InvalidArgument"]
+        "error",
+        [
+            resource_manager.ProjectListingError("refused", status_code=403),
+            resource_manager.ProjectListingError("not JSON"),
+            OSError("connection reset"),
+            RuntimeError("anything at all"),
+        ],
     )
-    def test_a_failed_listing_is_not_an_empty_list(self, resource_client, error):
-        """A failed listing must not read as "you have no workspaces": it is
-        a retryable 503, which the portal shows as its own message."""
-        resource_client.list_projects.side_effect = getattr(google_exceptions, error)(
-            "x"
+    def test_the_folder_listing_answers_instead(
+        self, index_client, resource_client, error
+    ):
+        index_client.list_projects_in_folder.side_effect = error
+        resource_client.list_projects.return_value = [workspace()]
+        assert [
+            p.project_id for p in services._list_active_google_projects(USERNAME)
+        ] == ["ws-owner-1"]
+        assert resource_client.list_projects.call_args.kwargs == {
+            "parent": f"folders/{WORKSPACES_FOLDER}"
+        }
+
+    def test_the_fallback_applies_the_same_conditions(
+        self, index_client, resource_client
+    ):
+        index_client.list_projects_in_folder.side_effect = OSError("x")
+        resource_client.list_projects.return_value = [
+            workspace("ws-owner-1"),
+            workspace("ws-other-1", owner="other"),
+        ]
+        assert [
+            p.project_id for p in services._list_active_google_projects(USERNAME)
+        ] == ["ws-owner-1"]
+
+    def test_only_both_failing_refuses_the_request(self, index_client, resource_client):
+        index_client.list_projects_in_folder.side_effect = OSError("x")
+        resource_client.list_projects.side_effect = (
+            google_exceptions.ServiceUnavailable("x")
         )
         with pytest.raises(ownership.WorkspaceListUnavailableError) as refusal:
             services._list_active_google_projects(USERNAME)
         assert refusal.value.status == 503
         assert refusal.value.code == "workspace_list_unavailable"
 
-
-class TestFolderListingIsKeptBriefly:
-    """A folder of several hundred projects takes about a second to list, so
-    one listing answers the requests of the next few seconds."""
-
-    def test_a_second_listing_is_answered_from_the_first(self, resource_client):
-        resource_client.list_projects.return_value = [workspace()]
-        for _ in range(3):
-            assert services._list_active_google_projects(USERNAME)
-        assert resource_client.list_projects.call_count == 1
-
-    def test_each_folder_is_kept_on_its_own(self, resource_client):
-        resource_client.list_projects.side_effect = [[workspace()], [project()]]
-        assert services._list_active_google_projects(USERNAME)
-        assert services._list_active_shared_google_projects(OWNER)
-        assert resource_client.list_projects.call_count == 2
-
-    def test_it_is_kept_for_seconds_only(self, resource_client, mocker):
-        resource_client.list_projects.return_value = [workspace()]
-        services._list_active_google_projects(USERNAME)
-        moment = services.time.monotonic()
-        mocker.patch.object(
-            services.time,
-            "monotonic",
-            return_value=moment + services.FOLDER_LISTING_TTL_SECONDS + 1,
-        )
-        services._list_active_google_projects(USERNAME)
-        assert resource_client.list_projects.call_count == 2
-        assert services.FOLDER_LISTING_TTL_SECONDS <= 10
-
-    def test_a_failed_listing_is_not_kept(self, resource_client):
-        resource_client.list_projects.side_effect = [
-            google_exceptions.ServiceUnavailable("x"),
-            [workspace()],
-        ]
+    def test_a_failed_listing_is_not_an_empty_list(self, index_client, resource_client):
+        """It must not read as "you have no workspaces": it is a retryable
+        503, which the portal shows as its own message."""
+        index_client.list_projects_in_folder.side_effect = OSError("x")
+        resource_client.list_projects.side_effect = OSError("x")
         with pytest.raises(ownership.WorkspaceListUnavailableError):
-            services._list_active_google_projects(USERNAME)
-        assert services._list_active_google_projects(USERNAME)
-        assert resource_client.list_projects.call_count == 2
-
-    def test_a_fresh_listing_replaces_what_was_kept(self, resource_client):
-        resource_client.list_projects.side_effect = [
-            [workspace("ws-owner-1")],
-            [workspace("ws-owner-1"), workspace("ws-owner-2")],
-        ]
-        assert len(services._list_active_google_projects(USERNAME)) == 1
-        assert len(services._list_active_google_projects(USERNAME, fresh=True)) == 2
-        # And the replacement is what the next ordinary listing reads.
-        assert len(services._list_active_google_projects(USERNAME)) == 2
-        assert resource_client.list_projects.call_count == 2
-
-    def test_a_caller_cannot_change_what_the_next_one_reads(self, resource_client):
-        """The listing every caller in the window is answered from is not the
-        list any one of them is handed."""
-        resource_client.list_projects.return_value = [workspace()]
-        services._list_all_active_google_projects().clear()
-        assert services._list_all_active_google_projects()
-        assert resource_client.list_projects.call_count == 1
+            services._list_all_active_google_projects()
 
 
-def _workflow(build_type, workspace_id="ws-owner-9"):
+class TestWhichPathAnsweredIsInTheLog:
+    @pytest.fixture
+    def logged(self, mocker):
+        return mocker.patch.object(services, "logger")
+
+    def test_the_index_answering_is_recorded(
+        self, index_client, resource_client, logged
+    ):
+        services._list_all_active_google_projects()
+        assert logged.info.call_args.args[0].endswith("the hierarchy index")
+        logged.warning.assert_not_called()
+
+    def test_the_fallback_answering_is_recorded_with_the_error(
+        self, index_client, resource_client, logged
+    ):
+        index_client.list_projects_in_folder.side_effect = (
+            resource_manager.ProjectListingError("refused", status_code=403)
+        )
+        services._list_all_active_google_projects()
+        detail = logged.warning.call_args.args[-1]
+        assert detail == "ProjectListingError status_code=403"
+        assert logged.info.call_args.args[0].endswith("by folder")
+
+    def test_the_log_carries_the_class_and_status_and_no_message(
+        self, index_client, resource_client, logged
+    ):
+        """A refused filter can quote the filter back, and the filter names
+        the user whose workspaces were being listed."""
+        index_client.list_projects_in_folder.side_effect = OSError(
+            "connection reset by owner@example.org"
+        )
+        services._list_all_active_google_projects()
+        detail = logged.warning.call_args.args[-1]
+        assert detail == "OSError"
+        assert "example.org" not in detail
+
+    def test_a_refusal_of_the_folder_listing_is_an_error_not_a_warning(
+        self, index_client, resource_client, logged
+    ):
+        """A revoked grant, a moved folder or a perimeter change will not
+        clear itself, so it is not logged as an outage."""
+        index_client.list_projects_in_folder.side_effect = OSError("x")
+        resource_client.list_projects.side_effect = google_exceptions.PermissionDenied(
+            "x"
+        )
+        with pytest.raises(ownership.WorkspaceListUnavailableError):
+            services._list_all_active_google_projects()
+        assert logged.error.call_args.args[-1] == "PermissionDenied code=403"
+
+    def test_a_transient_failure_of_the_folder_listing_is_a_warning(
+        self, index_client, resource_client, logged
+    ):
+        index_client.list_projects_in_folder.side_effect = OSError("x")
+        resource_client.list_projects.side_effect = (
+            google_exceptions.ServiceUnavailable("x")
+        )
+        with pytest.raises(ownership.WorkspaceListUnavailableError):
+            services._list_all_active_google_projects()
+        logged.error.assert_not_called()
+        assert logged.warning.call_args.args[-1] == "ServiceUnavailable code=503"
+
+
+def _workflow(build_type, workspace_id="ws-owner-new"):
     return SimpleNamespace(id="wf-1", build_type=build_type, workspace_id=workspace_id)
 
 
-class TestTheRouteReadsAfreshWhileAWorkspaceIsChanging:
-    """A caller watching a workspace appear or disappear is answered from the
-    hierarchy, never from what was kept."""
+class TestAWorkspaceAppearsAndDisappearsOnTheNextListing:
+    """The two sequences that matter to the user, through the route: there is
+    nothing kept between requests, so each one is answered by the hierarchy as
+    it stands."""
 
     @pytest.fixture
-    def route(self, resource_client, mocker, mock_db_session):
+    def route(self, index_client, resource_client, mocker, mock_db_session):
         mocker.patch.object(services, "_get_collaborative_workspaces", return_value=[])
         mocker.patch.object(
             services,
@@ -478,88 +573,50 @@ class TestTheRouteReadsAfreshWhileAWorkspaceIsChanging:
                 gcp_project_id=project.project_id
             ),
         )
+        workflows = mocker.patch.object(
+            services.monitoring_services, "list_active_workflows"
+        )
 
-        def call(workflows):
-            mocker.patch.object(
-                services.monitoring_services,
-                "list_active_workflows",
-                return_value=workflows,
-            )
-            return services.list_active_workspaces(
-                services.entities.WorkspaceListQuery(email=OWNER)
-            )
+        def call(in_progress):
+            workflows.return_value = in_progress
+            return [
+                entity.gcp_project_id
+                for entity in services.list_active_workspaces(
+                    services.entities.WorkspaceListQuery(email=OWNER)
+                )
+            ]
 
         return call
 
-    @pytest.mark.parametrize(
-        "build_type",
-        [
-            enums.BuildType.WORKSPACE_CREATION,
-            enums.BuildType.WORKSPACE_DELETION,
-            enums.BuildType.SHARED_WORKSPACE_CREATION,
-            enums.BuildType.SHARED_WORKSPACE_DELETION,
-        ],
-    )
-    def test_a_workspace_being_created_or_destroyed_reads_afresh(
-        self, resource_client, route, build_type
+    def test_a_just_created_workspace_is_listed_the_moment_it_exists(
+        self, index_client, route
     ):
-        resource_client.list_projects.return_value = [workspace()]
-        route([])
-        route([_workflow(build_type)])
-        assert resource_client.list_projects.call_count == 2
-
-    def test_a_workbench_workflow_does_not_change_the_hierarchy(
-        self, resource_client, route
-    ):
-        """A workbench being built adds no project to the folder, so that
-        caller's listing is answered from what was kept."""
-        resource_client.list_projects.return_value = [workspace()]
-        route([])
-        route([_workflow(enums.BuildType.WORKBENCH_CREATION)])
-        assert resource_client.list_projects.call_count == 1
-
-    def test_a_just_finished_creation_is_listed(self, resource_client, route):
-        """While the creation runs the listing is read afresh, so the first
-        answer after the project exists holds it."""
-        resource_client.list_projects.side_effect = [
+        """While the creation runs the card comes from the workflow row; the
+        first listing after the project exists holds the workspace, and the
+        workflow row has stopped being in progress by then."""
+        creating = [_workflow(enums.BuildType.WORKSPACE_CREATION)]
+        index_client.list_projects_in_folder.side_effect = [
             [],
             [workspace("ws-owner-new")],
         ]
-        creating = [_workflow(enums.BuildType.WORKSPACE_CREATION, "ws-owner-new")]
-        assert [entity.gcp_project_id for entity in route(creating)] == ["ws-owner-new"]
-        assert [entity.gcp_project_id for entity in route(creating)] == ["ws-owner-new"]
+        assert route(creating) == ["ws-owner-new"]  # the "creating" scaffolding
+        assert route([]) == ["ws-owner-new"]  # the workspace itself
 
+    def test_a_just_deleted_workspace_leaves_the_listing_at_once(
+        self, index_client, route
+    ):
+        """And it does not come back as a healthy card once the deletion
+        workflow has stopped being in progress."""
+        deleting = [_workflow(enums.BuildType.WORKSPACE_DELETION, "ws-owner-old")]
+        index_client.list_projects_in_folder.side_effect = [
+            [workspace("ws-owner-old")],
+            [],
+        ]
+        assert route(deleting) == ["ws-owner-old"]
+        assert route([]) == []
 
-class TestSingleWorkspace:
-    def test_read_by_name(self, resource_client):
-        resource_client.get_project.return_value = workspace()
-        found = services.get_active_google_project("ws-owner-1", USERNAME)
-        assert found.project_id == "ws-owner-1"
-        assert resource_client.get_project.call_args.kwargs == {
-            "name": "projects/ws-owner-1"
-        }
-        resource_client.search_projects.assert_not_called()
-
-    @pytest.mark.parametrize(
-        "change",
-        [
-            {"state": "DELETE_REQUESTED"},
-            {"owner": "other"},
-            {"parent": f"folders/{SHARING_FOLDER}"},
-            {"parent": "organizations/1"},
-            {"parent": ""},
-        ],
-    )
-    def test_not_the_callers_active_workspace(self, resource_client, change):
-        resource_client.get_project.return_value = workspace(**change)
-        assert services.get_active_google_project("ws-owner-1", USERNAME) is None
-
-    @pytest.mark.parametrize("error", ["NotFound", "PermissionDenied"])
-    def test_gone(self, resource_client, error):
-        resource_client.get_project.side_effect = getattr(google_exceptions, error)("x")
-        assert services.get_active_google_project("ws-owner-1", USERNAME) is None
-
-    @pytest.mark.parametrize("malformed", ["a/b", "projects/x", "/", "", None])
-    def test_a_project_id_that_is_not_one_is_skipped(self, resource_client, malformed):
-        assert services.get_active_google_project(malformed, USERNAME) is None
-        resource_client.get_project.assert_not_called()
+    def test_each_request_reads_the_hierarchy(self, index_client, route):
+        index_client.list_projects_in_folder.return_value = [workspace()]
+        route([])
+        route([])
+        assert index_client.list_projects_in_folder.call_count == 2

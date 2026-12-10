@@ -15,6 +15,9 @@ import google.cloud.iam_admin_v1
 from google.oauth2 import service_account
 
 from research_environment_api.library.google.billing import BillingClient
+from research_environment_api.library.google.resource_manager import (
+    ResourceManagerV1Client,
+)
 from research_environment_api.library.google.workspace import WorkspaceClient
 
 
@@ -137,6 +140,11 @@ class Config:
         )
         self.cloud_identity_client = self.google_workspace_client.cloud_identity_client
         self.google_cloud_resource_client = google.cloud.resourcemanager.ProjectsClient(
+            credentials=self.service_account_credentials
+        )
+        # Lists a folder's projects from Resource Manager's hierarchy index,
+        # which the v3 client has no surface for (see the module's docstring).
+        self.google_cloud_resource_v1_client = ResourceManagerV1Client(
             credentials=self.service_account_credentials
         )
         self.google_cloud_build_client = (

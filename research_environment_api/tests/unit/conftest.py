@@ -110,17 +110,6 @@ def client(app):
     return app.test_client()
 
 
-@pytest.fixture(autouse=True)
-def clear_folder_listings():
-    """The workspace listings keep a folder's projects for a few seconds per
-    process, so one test's folder must not answer the next one's."""
-    from research_environment_api.modules.workspace_management import services
-
-    services._clear_folder_listings()
-    yield
-    services._clear_folder_listings()
-
-
 @pytest.fixture
 def mock_db_session(mocker):
     """Mocks the database session context manager."""
