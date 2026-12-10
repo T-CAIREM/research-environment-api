@@ -204,6 +204,21 @@ class TestActivityFinishedByMachine:
 
         assert workbench.status == entities.WorkbenchStatus.STARTING
 
+    def test_a_start_whose_machine_is_still_coming_up_reports_starting(self):
+        """A machine that is still coming up has not finished its start, so the
+        workbench is not offered as running before it can answer."""
+        instance = _gce_instance(BASE_METADATA)
+        instance.status = "STAGING"
+
+        workbench = entities.Workbench.from_gce_instance(
+            instance, [_activity(BuildType.WORKBENCH_START)]
+        )
+
+        assert workbench.status == entities.WorkbenchStatus.STARTING
+        assert not entities.activity_finished_by_machine(
+            BuildType.WORKBENCH_START, "STAGING"
+        )
+
     def test_every_other_activity_still_decides_on_its_own(self):
         """Nothing about the machine says whether these have finished."""
         for build_type, expected in (

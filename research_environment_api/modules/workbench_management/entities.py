@@ -62,9 +62,13 @@ WORKBENCH_ACTIVITY_TYPE_MAP = {
 # status being written back -- cannot hold a workbench on "Stopping" or
 # "Starting" for good. Every other activity keeps deciding the status on its
 # own, because the machine's state does not say whether it has finished.
+#
+# A machine that is still coming up (STAGING) has not finished its start: there
+# the activity keeps saying "Starting", so a workbench is never offered as
+# running in the moments before the readiness check can look at it.
 ACTIVITY_END_STATE = {
     BuildType.WORKBENCH_STOP: ("TERMINATED",),
-    BuildType.WORKBENCH_START: ("RUNNING", "STAGING"),
+    BuildType.WORKBENCH_START: ("RUNNING",),
 }
 
 
