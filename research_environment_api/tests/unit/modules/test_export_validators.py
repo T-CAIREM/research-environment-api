@@ -1079,6 +1079,112 @@ def lm_like():
     return i32(19 | OBJ | ATTR) + i32(3) + body + names
 
 
+# Byte code, written the way R's serialize.c writes it (WriteBC, WriteBC1,
+# WriteBCLang). These streams are built from that source by hand: there is
+# no R here to write one.
+
+NIL = i32(254)
+MISSING = i32(251)
+BC_CELLS = {"lang": 6, "list": 2, "attrlang": 240, "attrlist": 239}
+
+
+def sym(name):
+    return i32(1) + chars(name)
+
+
+def namespace(*names):
+    return i32(249) + i32(0) + i32(len(names)) + b"".join(chars(n) for n in names)
+
+
+def bc_cell(node):
+    """One cell of the language skeleton inside byte code, written as a bare
+    type number and then its parts. A cell is ``(kind, tag, car, cdr)``, or
+    ``(kind, attributes, tag, car, cdr)`` for the two kinds that carry
+    attributes. ``("item", raw)`` is the writer's pad and then a whole item;
+    ``("repdef", index, cell)`` gives a cell its place in byte code's own
+    reps table and ``("repref", index)`` names that cell again."""
+    kind = node[0]
+    if kind == "repref":
+        return i32(243) + i32(node[1])
+    if kind == "repdef":
+        return i32(244) + i32(node[1]) + _bc_parts(node[2])
+    if kind == "item":
+        return i32(0) + node[1]
+    return _bc_parts(node)
+
+
+def _bc_parts(node):
+    head = i32(BC_CELLS[node[0]])
+    if node[0] in ("attrlang", "attrlist"):
+        head += node[1]
+        tag, car, cdr = node[2:]
+    else:
+        tag, car, cdr = node[1:]
+    return head + tag + bc_cell(car) + bc_cell(cdr)
+
+
+def bc_body(code, consts):
+    """The code vector, the number of constants, then each constant: byte
+    code of its own, a language cell, or a type number and a whole item."""
+    out = ints(code) + i32(len(consts))
+    for const in consts:
+        if const[0] == "bcode":
+            out += i32(21) + bc_body(const[1], const[2])
+        elif const[0] == "const":
+            out += i32(const[1]) + const[2]
+        else:
+            out += bc_cell(const)
+    return out
+
+
+def bcode(code, consts, reps=1):
+    """A byte-compiled body: the size of the reps table, then the rest."""
+    return i32(21) + i32(reps) + bc_body(code, consts)
+
+
+def closure(body, formals=None, env=None):
+    """A function: the environment is the tag, the formals the CAR and the
+    body the CDR."""
+    formals = i32(2 | TAG) + sym("mu") + MISSING + NIL if formals is None else formals
+    return i32(3 | TAG) + (namespace("stats") if env is None else env) + formals + body
+
+
+# log(mu), as a byte-code constant: a call whose CAR is a symbol and whose
+# CDR is a one-element list.
+LOG_MU = (
+    "lang",
+    NIL,
+    ("item", sym("log")),
+    ("list", NIL, ("item", sym("mu")), ("item", NIL)),
+)
+CODE = [12, 26, 1, 0, 23, 1, 4, 38, 2, 1]
+
+
+def glm_like(body):
+    """A glm-shaped object: a classed list whose family is a classed list
+    holding a function with the given body."""
+    family = (
+        i32(19 | OBJ | ATTR)
+        + i32(2)
+        + strs(["binomial"])
+        + closure(body)
+        + attrs([("names", strs(["family", "linkfun"])), ("class", strs(["family"]))])
+    )
+    return (
+        i32(19 | OBJ | ATTR)
+        + i32(3)
+        + reals([0.5, 1.5])
+        + ints([2])
+        + family
+        + attrs(
+            [
+                ("names", strs(["coefficients", "rank", "family"])),
+                ("class", strs(["glm", "lm"])),
+            ]
+        )
+    )
+
+
 class TestRds:
     @pytest.mark.parametrize("compress", [gzip.compress, bz2.compress, lambda b: b])
     def test_model(self, compress):
@@ -1187,6 +1293,98 @@ class TestRds:
         )
         root = i32(19 | OBJ | ATTR) + i32(2) + factor + reals([1.0, 2.0]) + names
         refused(".rds", rds(root), ContentRefusedError)
+
+    @pytest.mark.parametrize("compress", [gzip.compress, bz2.compress, lambda b: b])
+    def test_byte_compiled_function(self, compress):
+        """A fitted model carries functions (its family, for one); in a
+        byte-compiled package their bodies are byte code."""
+        data = rds(glm_like(bcode(CODE, [LOG_MU, ("const", 16, strs(["logit"]))])))
+        assert validate(".rds", data).format == "rds"
+
+    def test_byte_code_constant_with_attributes(self):
+        cell = (
+            "attrlang",
+            attrs([("srcref", ints([1, 2]))]),
+            NIL,
+            ("item", sym("log")),
+            ("item", NIL),
+        )
+        data = rds(glm_like(bcode(CODE, [cell, ("const", 14, reals([1e-10]))])))
+        assert validate(".rds", data).format == "rds"
+
+    def test_byte_code_cell_written_once_and_named_again(self):
+        body = bcode(CODE, [("repdef", 0, LOG_MU), ("repref", 0)], reps=2)
+        assert validate(".rds", rds(glm_like(body))).format == "rds"
+
+    def test_byte_code_inside_byte_code(self):
+        inner = ("bcode", [12, 4, 1], [LOG_MU])
+        body = bcode(CODE, [inner, ("const", 16, strs(["logit"]))])
+        assert validate(".rds", rds(glm_like(body))).format == "rds"
+
+    def test_data_frame_in_byte_code_constants(self):
+        body = bcode(CODE, [("const", 19, data_frame(rows=5))])
+        error = refused(".rds", rds(glm_like(body)), ContentRefusedError)
+        assert error.extra["reason"] == "keeps_training_data"
+
+    def test_data_frame_in_byte_code_constant_attributes(self):
+        cell = (
+            "attrlang",
+            attrs([("model", data_frame(rows=5))]),
+            NIL,
+            ("item", sym("log")),
+            ("item", NIL),
+        )
+        error = refused(".rds", rds(glm_like(bcode(CODE, [cell]))), ContentRefusedError)
+        assert error.extra["reason"] == "keeps_training_data"
+
+    def test_text_in_byte_code_constants(self):
+        rows = [r.decode() for r in CSV.splitlines()[:300]]
+        body = bcode(CODE, [("const", 16, strs(rows))])
+        error = refused(".rds", rds(glm_like(body)), ContentRefusedError)
+        assert error.extra["detail"] == "rows of values found in the text of the file"
+
+    def test_reference_table_counts_symbols_inside_byte_code(self):
+        """Whole items inside byte code extend the reference table, as they
+        do in R's reader, so a symbol written there first can be named by
+        index later. Here it is the class attribute's tag: a table out of
+        step would resolve to another name and miss the data frame."""
+        body = bcode(CODE, [("const", 1, sym("class"))])
+        names = i32(2 | TAG) + sym("names") + strs(["a", "f"])
+        # The table in the order R fills it: the function's namespace, its
+        # formal "mu", then "class" from the constant pool.
+        klass = i32(2 | TAG) + i32((3 << 8) | 255) + strs(["data.frame"])
+        root = (
+            i32(19 | OBJ | ATTR)
+            + i32(2)
+            + reals([1.0, 2.0])
+            + closure(body)
+            + names
+            + klass
+            + NIL
+        )
+        error = refused(".rds", rds(root), ContentRefusedError)
+        assert error.extra["reason"] == "keeps_training_data"
+
+    def test_byte_code_constant_count_is_bounded(self):
+        """A constant pool that claims more constants than it holds is
+        stopped by the item limit."""
+        body = i32(21) + i32(1) + ints([12]) + i32(2**31 - 1) + NIL * 400
+        error = refused(
+            ".rds",
+            rds(glm_like(body)),
+            NotCheckableError,
+            limits=v.Limits(max_items=200),
+        )
+        assert error.extra["detail"] == "too many R objects to check"
+
+    def test_truncated_byte_code(self):
+        """Byte code the walker cannot follow to its end is not checkable,
+        wherever the stream stops; nothing else may be raised."""
+        body = bcode(CODE, [LOG_MU, ("const", 16, strs(["logit"]))])
+        whole = rds(glm_like(body), lambda b: b)
+        start = whole.index(body)
+        for cut in range(1, len(body)):
+            refused(".rds", whole[: start + cut], NotCheckableError)
 
     def test_ascii_format(self):
         refused(".rds", gzip.compress(b"A\n3\n263168\n197888\n"), NotCheckableError)
