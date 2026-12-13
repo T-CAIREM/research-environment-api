@@ -97,6 +97,22 @@ def activities_still_deciding(
     ]
 
 
+def activities_finished_by_machine(
+    workflows_in_progress: Iterable[models.WorkbenchActivity],
+    instances: Iterable[ComputeEngineInstance],
+) -> List[models.WorkbenchActivity]:
+    """The activities whose machine has already reached their end state: the
+    ones ``activities_still_deciding`` leaves out."""
+    status_by_name = {instance.name: instance.status for instance in instances}
+    return [
+        workflow
+        for workflow in workflows_in_progress
+        if activity_finished_by_machine(
+            workflow.build_type, status_by_name.get(workflow.workbench_id, "")
+        )
+    ]
+
+
 RSTUDIO_STATUS_MAP = {
     "SERVING": WorkbenchStatus.RUNNING,
     "STOPPED": WorkbenchStatus.STOPPED,

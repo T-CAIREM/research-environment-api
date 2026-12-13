@@ -64,6 +64,12 @@ def instances(mocker):
     return found
 
 
+@pytest.fixture(autouse=True)
+def mark_workflows_succeeded(mocker):
+    """Recording an activity as finished, kept off any database here."""
+    return mocker.patch.object(services.monitoring_services, "mark_workflows_succeeded")
+
+
 class TestListWorkbenches:
     def test_a_just_started_workbench_is_reported_as_starting(
         self, notebooks_client, instances
@@ -121,10 +127,11 @@ class TestListWorkbenches:
         assert [w.status for w in workbenches] == [entities.WorkbenchStatus.STARTING]
 
     def test_a_start_left_behind_does_not_report_starting_for_good(
-        self, notebooks_client, instances, mocker
+        self, notebooks_client, instances, mocker, mark_workflows_succeeded
     ):
         """The machine has been up for days, so whatever a start still
-        recorded as in progress says, the workbench is running."""
+        recorded as in progress says, the workbench is running, and the start
+        is recorded as finished."""
         instances[0] = _instance(started_ago=timedelta(days=2))
         mocker.patch.object(
             services, "_fetch_gce_instances_raw", return_value=instances
@@ -138,12 +145,14 @@ class TestListWorkbenches:
 
         assert [w.status for w in workbenches] == [entities.WorkbenchStatus.RUNNING]
         notebooks_client.get_instance.assert_not_called()
+        mark_workflows_succeeded.assert_called_once_with([workflow.id])
 
     def test_a_stop_left_behind_does_not_report_stopping_for_good(
-        self, notebooks_client, instances, mocker
+        self, notebooks_client, instances, mocker, mark_workflows_succeeded
     ):
         """The machine is down, so a stop still recorded as in progress has
-        plainly finished: the workbench is stopped, not stopping."""
+        plainly finished: the workbench is stopped, not stopping, and the stop
+        is recorded as finished."""
         instances[0] = _instance()
         instances[0].status = "TERMINATED"
         mocker.patch.object(
@@ -157,6 +166,7 @@ class TestListWorkbenches:
         workbenches = list(services.list_workbenches(PROJECT_ID, [workflow]))
 
         assert [w.status for w in workbenches] == [entities.WorkbenchStatus.STOPPED]
+        mark_workflows_succeeded.assert_called_once_with([workflow.id])
 
 
 class TestGetComputeEngineWorkbench:
