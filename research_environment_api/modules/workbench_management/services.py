@@ -12,6 +12,7 @@ from google.iam.v1 import policy_pb2
 from research_environment_api.background import enums, schedulers, constants
 from research_environment_api.modules.app import app
 from research_environment_api.modules.identities import same_identity
+from research_environment_api.modules.logger import logger
 from research_environment_api.modules.workbench_management import (
     entities,
     models as workbench_models,
@@ -71,6 +72,9 @@ def list_workbenches(
     # other, so a status left behind cannot keep the check from running.
     deciding_workflows = entities.activities_still_deciding(
         workflows_in_progress, gce_instances
+    )
+    _settle_activities_finished_by_machine(
+        gcp_project_id, workflows_in_progress, gce_instances
     )
     starting_workbenches = readiness.starting_workbench_names(
         gcp_project_id,
@@ -143,6 +147,9 @@ def get_compute_engine_workbench(
     deciding_workflows = entities.activities_still_deciding(
         workflows_in_progress, [gce_instance]
     )
+    _settle_activities_finished_by_machine(
+        gcp_project_id, workflows_in_progress, [gce_instance]
+    )
     starting_workbenches = readiness.starting_workbench_names(
         gcp_project_id,
         [gce_instance],
@@ -153,6 +160,48 @@ def get_compute_engine_workbench(
         workflows_in_progress,
         gce_instance.name in starting_workbenches,
     )
+
+
+def _settle_activities_finished_by_machine(
+    gcp_project_id: str,
+    workflows_in_progress: Iterable[models.WorkbenchActivity],
+    instances: Iterable[ComputeEngineInstance],
+) -> None:
+    """Record as finished the stops and starts whose machine shows them done.
+
+    Such an activity already no longer decides its workbench's status, but
+    only while the machine stays in that state: a stop left in progress would
+    report its workbench as stopping again once the machine is started, and a
+    start left in progress as starting once it is stopped. Recording it as
+    successful, the status its task chain writes when it ends well and the one
+    the safety-net check writes for a machine in this state, ends that.
+
+    Doing so while the activity's task chain is still running changes nothing
+    about how the chain ends: none of its remaining steps reads the status,
+    its last step writes its own result over this one, and the safety-net
+    check finds nothing left to do, as it does after the chain.
+
+    Best effort: nothing is written unless an activity qualifies, and a write
+    that fails is logged and the listing carries on. The status reported is
+    the same either way.
+    """
+    finished = [
+        workflow.id
+        for workflow in entities.activities_finished_by_machine(
+            workflows_in_progress, instances
+        )
+        if workflow.workspace_id == gcp_project_id
+    ]
+    if not finished:
+        return
+    try:
+        monitoring_services.mark_workflows_succeeded(finished)
+    except Exception as error:  # noqa: BLE001 - never break a listing
+        logger.warning(
+            f"Could not record {len(finished)} finished activities in "
+            f"{gcp_project_id} as done: {type(error).__name__}. Reporting their "
+            f"workbenches from their machines."
+        )
 
 
 def _fetch_gce_instances_raw(gcp_project_id: str) -> Iterable[ComputeEngineInstance]:
