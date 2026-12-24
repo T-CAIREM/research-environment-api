@@ -108,3 +108,53 @@ def test_a_workbench_create_still_answers_the_workflow_id(api, create):
     response = api.post("/workbench/create", json=CREATE, headers=AUTH)
     assert response.status_code == 200
     assert response.get_json()["workflow_id"] == create.return_value
+
+
+UPDATE = {
+    "workbench_type": "jupyter",
+    "workspace_project_id": "proj-1",
+    "user_email": "user@example.org",
+    "workbench_resource_id": "wb-1",
+    "machine_type": "n1-standard-1",
+}
+
+
+def test_a_quota_refusal_returns_409_without_a_traceback(api, owned_workspace, mocker):
+    """A resize the project's CPU quota forbids is a client refusal, not a 500."""
+    from research_environment_api.background import schedulers
+    from research_environment_api.modules.logger import logger
+    from research_environment_api.modules.monitoring_management import exceptions
+    from research_environment_api.modules.workbench_management import entities
+
+    message = "Quota CPUS has been exceeded - estimated usage: 68, when limit is 32"
+    workbench = SimpleNamespace(
+        sharing_bucket_identifiers=[],
+        region="us-central1",
+        machine_type=entities.MachineType.N1_STANDARD_1,
+        id="wb-1",
+        dataset_identifier="ds-1",
+        bucket_name="b-1",
+        zone="us-central1-a",
+    )
+    mocker.patch.object(
+        schedulers.services, "get_compute_engine_workbench", return_value=workbench
+    )
+    mocker.patch.object(
+        schedulers, "specify_buckets_fusing_permissions", return_value={}
+    )
+    mocker.patch.object(schedulers.monitoring_services, "clear_quotas_cache")
+    mocker.patch.object(
+        schedulers.monitoring_services,
+        "check_workbench_update_quotas",
+        side_effect=exceptions.QuotaExceededError(message),
+    )
+    log_exception = mocker.patch.object(logger, "exception")
+    log_warning = mocker.patch.object(logger, "warning")
+
+    response = api.put("/workbench/update", json=UPDATE, headers=AUTH)
+
+    assert response.status_code == 409
+    assert response.get_json() == {"error": message}
+    log_exception.assert_not_called()
+    log_warning.assert_called_once()
+    assert message in log_warning.call_args.args[1]
